@@ -3,7 +3,7 @@ import logging
 
 import discord
 
-from .lobby_assignments import assign_tables
+from .lobby_assignments import GameMode, LobbyPlayer, assign_tables
 
 
 SEATS = ("East", "South", "West", "North")
@@ -18,15 +18,18 @@ class LobbyView(discord.ui.View):
         self.officer_role = officer_role
         self.maintainer_id = maintainer_id
         self.creator_id = creator_id
-        self.player_ids: list[int] = []
+        self.players: dict[int, LobbyPlayer] = {}
         self.closed = False
         self.lock = asyncio.Lock()
 
     def roster(self) -> str:
         status = " (closed)" if self.closed else ""
-        players = "\n".join(f"<@{player_id}>" for player_id in self.player_ids)
+        players = "\n".join(
+            f"<@{player.discord_id}>" + (f" - {player.preference}" if player.preference else "")
+            for player in self.players.values()
+        )
         return (
-            f"**Lobby: {self.name}**{status}\n{players or 'No players yet.'}"
+            f"**Lobby: {self.name}**{status}\n**Players: {len(self.players)}**\n{players or 'No players yet.'}"
             "\n\n**Menus:** top = Add Others; bottom = Remove Others"
         )
 
@@ -73,11 +76,13 @@ class LobbyView(discord.ui.View):
         else:
             await interaction.response.send_message(message, ephemeral=True)
 
-    async def add_player(self, interaction: discord.Interaction, player_id: int) -> None:
-        self.player_ids.append(player_id)
+    async def add_player(
+        self, interaction: discord.Interaction, player_id: int, preference: GameMode | None = None
+    ) -> None:
+        self.players[player_id] = LobbyPlayer(player_id, preference)
         # Leave room for the closed marker.
         if len(self.roster()) + len(" (closed)") > MESSAGE_LIMIT:
-            self.player_ids.pop()
+            self.players.pop(player_id)
             await interaction.followup.send("This lobby is full; its roster cannot fit in a Discord message.", ephemeral=True)
             return
         updated = False
@@ -86,31 +91,69 @@ class LobbyView(discord.ui.View):
             updated = True
         finally:
             if not updated:
-                self.player_ids.pop()
+                self.players.pop(player_id)
 
     async def remove_player(self, interaction: discord.Interaction, player_id: int) -> None:
-        index = self.player_ids.index(player_id)
-        self.player_ids.pop(index)
+        players = self.players.copy()
+        self.players.pop(player_id)
         updated = False
         try:
             await self.update_roster_message(interaction)
             updated = True
         finally:
             if not updated:
-                self.player_ids.insert(index, player_id)
+                self.players = players
 
-    @discord.ui.button(label="Join", style=discord.ButtonStyle.success)
+    async def join_with_preference(self, interaction: discord.Interaction, preference: GameMode) -> None:
+        await interaction.response.defer()
+        async with self.lock:
+            if self.closed:
+                await interaction.followup.send("This lobby is closed.", ephemeral=True)
+                return
+            player_id = interaction.user.id
+            if player_id not in self.players:
+                await self.add_player(interaction, player_id, preference)
+                return
+            previous = self.players[player_id]
+            if previous.preference == preference:
+                await interaction.followup.send(f"Your preference is already {preference}.", ephemeral=True)
+                return
+            self.players[player_id] = LobbyPlayer(player_id, preference)
+            if len(self.roster()) + len(" (closed)") > MESSAGE_LIMIT:
+                self.players[player_id] = previous
+                await interaction.followup.send(
+                    "Your preference cannot be displayed because the lobby roster is full.",
+                    ephemeral=True,
+                )
+                return
+            updated = False
+            try:
+                await self.update_roster_message(interaction)
+                updated = True
+            finally:
+                if not updated:
+                    self.players[player_id] = previous
+
+    @discord.ui.button(label="Join", style=discord.ButtonStyle.success, row=0)
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
             if self.closed:
                 await interaction.followup.send("This lobby is closed.", ephemeral=True)
-            elif interaction.user.id in self.player_ids:
+            elif interaction.user.id in self.players:
                 await interaction.followup.send("You are already in this lobby.", ephemeral=True)
             else:
                 await self.add_player(interaction, interaction.user.id)
 
-    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Add Others", row=1)
+    @discord.ui.button(label="Join Sanma", style=discord.ButtonStyle.secondary, row=0)
+    async def join_sanma(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.join_with_preference(interaction, "Sanma")
+
+    @discord.ui.button(label="Join Yonma", style=discord.ButtonStyle.secondary, row=0)
+    async def join_yonma(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.join_with_preference(interaction, "Yonma")
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Add Others", row=2)
     async def add_others(self, interaction: discord.Interaction, select: discord.ui.UserSelect) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -118,12 +161,12 @@ class LobbyView(discord.ui.View):
                 await interaction.followup.send("This lobby is closed.", ephemeral=True)
             elif not self.can_manage(interaction.user):
                 await interaction.followup.send("Only the lobby creator or an officer can add others.", ephemeral=True)
-            elif select.values[0].id in self.player_ids:
+            elif select.values[0].id in self.players:
                 await interaction.followup.send("That user is already in this lobby.", ephemeral=True)
             else:
                 await self.add_player(interaction, select.values[0].id)
 
-    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Remove Others", row=2)
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Remove Others", row=3)
     async def remove_others(self, interaction: discord.Interaction, select: discord.ui.UserSelect) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -131,23 +174,23 @@ class LobbyView(discord.ui.View):
                 await interaction.followup.send("This lobby is closed.", ephemeral=True)
             elif not self.can_manage(interaction.user):
                 await interaction.followup.send("Only the lobby creator or an officer can remove others.", ephemeral=True)
-            elif select.values[0].id not in self.player_ids:
+            elif select.values[0].id not in self.players:
                 await interaction.followup.send("That user is not in this lobby.", ephemeral=True)
             else:
                 await self.remove_player(interaction, select.values[0].id)
 
-    @discord.ui.button(label="Leave", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Leave", style=discord.ButtonStyle.secondary, row=1)
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
             if self.closed:
                 await interaction.followup.send("This lobby is closed.", ephemeral=True)
-            elif interaction.user.id not in self.player_ids:
+            elif interaction.user.id not in self.players:
                 await interaction.followup.send("You are not in this lobby.", ephemeral=True)
             else:
                 await self.remove_player(interaction, interaction.user.id)
 
-    @discord.ui.button(label="Assign Tables", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Assign Tables", style=discord.ButtonStyle.primary, row=1)
     async def assign(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -160,11 +203,11 @@ class LobbyView(discord.ui.View):
                     ephemeral=True,
                 )
                 return
-            if len(self.player_ids) < 3:
+            if len(self.players) < 3:
                 await interaction.followup.send("At least three players are required to assign tables.", ephemeral=True)
                 return
 
-            tables, sitting_out = assign_tables(self.player_ids)
+            tables, sitting_out = assign_tables(list(self.players.values()))
             await self.close_lobby(interaction)
 
             sections = [
@@ -189,7 +232,7 @@ class LobbyView(discord.ui.View):
                     allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
                 )
 
-    @discord.ui.button(label="Close Lobby", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Close Lobby", style=discord.ButtonStyle.danger, row=1)
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:

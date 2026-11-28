@@ -6,6 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import discord
 
 from ext.Utilities.lobby import LobbyView, MESSAGE_LIMIT
+from ext.Utilities.lobby_assignments import LobbyPlayer
+
+
+def set_players(view, player_ids):
+    view.players = {player_id: LobbyPlayer(player_id) for player_id in player_ids}
 
 
 def interaction(user_id: int, officer: bool = False):
@@ -25,10 +30,12 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         self.view = LobbyView("Leaderboard Games", "Officer", 123, creator_id=42)
 
     async def test_join_leave_and_duplicate_actions(self):
+        self.assertIn("**Players: 0**", self.view.roster())
         first = interaction(1)
         await self.view.join.callback(first)
-        self.assertEqual(self.view.player_ids, [1])
-        self.assertIn("<@1>", first.message.edit.await_args.kwargs["content"])
+        self.assertEqual(list(self.view.players), [1])
+        self.assertIn("**Players: 1**", first.message.edit.await_args.kwargs["content"])
+        self.assertIn("\n<@1>\n", first.message.edit.await_args.kwargs["content"])
         self.assertFalse(first.message.edit.await_args.kwargs["allowed_mentions"].users)
 
         duplicate = interaction(1)
@@ -40,65 +47,106 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         missing.followup.send.assert_awaited_once_with("You are not in this lobby.", ephemeral=True)
 
         await self.view.leave.callback(first)
-        self.assertEqual(self.view.player_ids, [])
+        self.assertEqual(list(self.view.players), [])
+        self.assertIn("**Players: 0**", first.message.edit.await_args.kwargs["content"])
         self.assertIn("No players yet.", first.message.edit.await_args.kwargs["content"])
+
+    async def test_join_with_preference_and_change_it(self):
+        user = interaction(1)
+        await self.view.join_sanma.callback(user)
+        self.assertEqual(self.view.players[1], LobbyPlayer(1, "Sanma"))
+        self.assertIn("<@1> - Sanma", user.message.edit.await_args.kwargs["content"])
+        await self.view.join_yonma.callback(user)
+        self.assertEqual(self.view.players[1], LobbyPlayer(1, "Yonma"))
+        await self.view.join_yonma.callback(user)
+        self.assertIn("already Yonma", user.followup.send.await_args.args[0])
+
+        user.message.edit.side_effect = RuntimeError("edit failed")
+        with self.assertRaises(RuntimeError):
+            await self.view.join_sanma.callback(user)
+        self.assertEqual(self.view.players[1], LobbyPlayer(1, "Yonma"))
+
+    async def test_manager_added_player_can_set_preference(self):
+        with patch.object(discord.ui.UserSelect, "values", new_callable=PropertyMock) as values:
+            values.return_value = [SimpleNamespace(id=5)]
+            await self.view.add_others.callback(interaction(42))
+        self.assertEqual(self.view.players[5], LobbyPlayer(5))
+        await self.view.join_sanma.callback(interaction(5))
+        self.assertEqual(self.view.players[5], LobbyPlayer(5, "Sanma"))
+
+    async def test_preference_change_rejected_when_roster_would_be_too_long(self):
+        self.view.name = "x"
+        player_id = 10**18
+        while True:
+            self.view.players[player_id] = LobbyPlayer(player_id)
+            if len(self.view.roster()) + len(" (closed)") > MESSAGE_LIMIT:
+                self.view.players.pop(player_id)
+                break
+            player_id += 1
+        self.view.name += "x" * (MESSAGE_LIMIT - len(self.view.roster()) - len(" (closed)"))
+        user = interaction(10**18)
+        await self.view.join_sanma.callback(user)
+        self.assertEqual(self.view.players[10**18], LobbyPlayer(10**18))
+        self.assertIn("roster is full", user.followup.send.await_args.args[0])
+        user.message.edit.assert_not_awaited()
 
     async def test_add_others_permissions_and_duplicates(self):
         with patch.object(discord.ui.UserSelect, "values", new_callable=PropertyMock) as values:
             values.return_value = [SimpleNamespace(id=5)]
             unauthorized = interaction(1)
             await self.view.add_others.callback(unauthorized)
-            self.assertEqual(self.view.player_ids, [])
+            self.assertEqual(list(self.view.players), [])
             self.assertTrue(unauthorized.followup.send.await_args.kwargs["ephemeral"])
 
             creator = interaction(42)
             await self.view.add_others.callback(creator)
-            self.assertEqual(self.view.player_ids, [5])
+            self.assertEqual(list(self.view.players), [5])
             self.assertIn("<@5>", creator.message.edit.await_args.kwargs["content"])
             self.assertFalse(creator.message.edit.await_args.kwargs["allowed_mentions"].users)
 
             officer = interaction(10, officer=True)
             await self.view.add_others.callback(officer)
-            self.assertEqual(self.view.player_ids, [5])
+            self.assertEqual(list(self.view.players), [5])
             self.assertIn("already in this lobby", officer.followup.send.await_args.args[0])
 
             values.return_value = [SimpleNamespace(id=6)]
             await self.view.add_others.callback(officer)
-            self.assertEqual(self.view.player_ids, [5, 6])
+            self.assertEqual(list(self.view.players), [5, 6])
+            self.assertIn("**Players: 2**", officer.message.edit.await_args.kwargs["content"])
 
             self.view.closed = True
             await self.view.add_others.callback(creator)
-            self.assertEqual(self.view.player_ids, [5, 6])
+            self.assertEqual(list(self.view.players), [5, 6])
             self.assertIn("closed", creator.followup.send.await_args.args[0])
 
     async def test_add_others_rejects_full_lobby_and_restores_state_on_edit_failure(self):
         with patch.object(discord.ui.UserSelect, "values", new_callable=PropertyMock) as values:
             values.return_value = [SimpleNamespace(id=5)]
-            self.view.player_ids = list(range(10**18, 10**18 + 100))
+            set_players(self.view, range(10**18, 10**18 + 100))
             creator = interaction(42)
             await self.view.add_others.callback(creator)
-            self.assertNotIn(5, self.view.player_ids)
+            self.assertNotIn(5, self.view.players)
             self.assertIn("lobby is full", creator.followup.send.await_args.args[0])
             creator.message.edit.assert_not_awaited()
 
-            self.view.player_ids = [1]
+            set_players(self.view, [1])
             creator.message.edit.side_effect = RuntimeError("edit failed")
             with self.assertRaises(RuntimeError):
                 await self.view.add_others.callback(creator)
-            self.assertEqual(self.view.player_ids, [1])
+            self.assertEqual(list(self.view.players), [1])
 
     async def test_remove_others_permissions_and_roster(self):
-        self.view.player_ids = [5, 6, 7]
+        set_players(self.view, [5, 6, 7])
         with patch.object(discord.ui.UserSelect, "values", new_callable=PropertyMock) as values:
             values.return_value = [SimpleNamespace(id=5)]
             unauthorized = interaction(1)
             await self.view.remove_others.callback(unauthorized)
-            self.assertEqual(self.view.player_ids, [5, 6, 7])
+            self.assertEqual(list(self.view.players), [5, 6, 7])
             self.assertTrue(unauthorized.followup.send.await_args.kwargs["ephemeral"])
 
             creator = interaction(42)
             await self.view.remove_others.callback(creator)
-            self.assertEqual(self.view.player_ids, [6, 7])
+            self.assertEqual(list(self.view.players), [6, 7])
             self.assertNotIn("<@5>", creator.message.edit.await_args.kwargs["content"])
             self.assertFalse(creator.message.edit.await_args.kwargs["allowed_mentions"].users)
 
@@ -107,39 +155,41 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("not in this lobby", officer.followup.send.await_args.args[0])
             values.return_value = [SimpleNamespace(id=6)]
             await self.view.remove_others.callback(officer)
-            self.assertEqual(self.view.player_ids, [7])
+            self.assertEqual(list(self.view.players), [7])
 
             self.view.closed = True
             values.return_value = [SimpleNamespace(id=7)]
             await self.view.remove_others.callback(creator)
-            self.assertEqual(self.view.player_ids, [7])
+            self.assertEqual(list(self.view.players), [7])
             self.assertIn("closed", creator.followup.send.await_args.args[0])
 
     async def test_remove_others_restores_roster_on_edit_failure(self):
-        self.view.player_ids = [1, 2, 3]
+        set_players(self.view, [1, 2, 3])
         creator = interaction(42)
         creator.message.edit.side_effect = RuntimeError("edit failed")
         with patch.object(discord.ui.UserSelect, "values", new_callable=PropertyMock) as values:
             values.return_value = [SimpleNamespace(id=2)]
             with self.assertRaises(RuntimeError):
                 await self.view.remove_others.callback(creator)
-        self.assertEqual(self.view.player_ids, [1, 2, 3])
+        self.assertEqual(list(self.view.players), [1, 2, 3])
 
     async def test_menu_labels_match_component_order(self):
         components = self.view.to_components()
         self.assertIn("top = Add Others; bottom = Remove Others", self.view.roster())
-        self.assertEqual(components[1]["components"][0]["placeholder"], "Add Others")
-        self.assertEqual(components[2]["components"][0]["placeholder"], "Remove Others")
+        self.assertEqual([item["label"] for item in components[0]["components"]], ["Join", "Join Sanma", "Join Yonma"])
+        self.assertEqual([item["label"] for item in components[1]["components"]], ["Leave", "Assign Tables", "Close Lobby"])
+        self.assertEqual(components[2]["components"][0]["placeholder"], "Add Others")
+        self.assertEqual(components[3]["components"][0]["placeholder"], "Remove Others")
 
     async def test_only_creator_or_officer_can_assign_and_at_least_three_are_required(self):
-        self.view.player_ids = [1, 2, 3]
+        set_players(self.view, [1, 2, 3])
         non_officer = interaction(1)
         await self.view.assign.callback(non_officer)
         self.assertIn("creator or an officer", non_officer.followup.send.await_args.args[0])
         self.assertTrue(non_officer.followup.send.await_args.kwargs["ephemeral"])
         self.assertFalse(self.view.closed)
 
-        self.view.player_ids = [1, 2]
+        set_players(self.view, [1, 2])
         officer = interaction(10, officer=True)
         await self.view.assign.callback(officer)
         officer.followup.send.assert_awaited_once_with(
@@ -148,7 +198,7 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.view.closed)
 
     async def test_creator_can_assign_without_officer_role(self):
-        self.view.player_ids = [1, 2, 3]
+        set_players(self.view, [1, 2, 3])
         creator = interaction(42)
         await self.view.assign.callback(creator)
         self.assertTrue(self.view.closed)
@@ -162,17 +212,17 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.view.join.callback(interaction(2))
         await self.view.join.callback(interaction(3))
-        self.assertEqual(self.view.player_ids, [1, 2, 3])
-        self.assertEqual(other.player_ids, [1])
+        self.assertEqual(list(self.view.players), [1, 2, 3])
+        self.assertEqual(list(other.players), [1])
 
         await self.view.assign.callback(interaction(10, officer=True))
         await other.join.callback(interaction(4))
         self.assertTrue(self.view.closed)
         self.assertFalse(other.closed)
-        self.assertEqual(other.player_ids, [1, 4])
+        self.assertEqual(list(other.players), [1, 4])
 
     async def test_assign_closes_lobby_and_announces_seats_and_sit_out(self):
-        self.view.player_ids = [1, 2, 3, 4, 5]
+        set_players(self.view, [1, 2, 3, 4, 5])
         officer = interaction(10, officer=True)
         with patch("ext.Utilities.lobby.assign_tables", return_value=([[4, 3, 2, 1]], [5])):
             await self.view.assign.callback(officer)
@@ -207,7 +257,7 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_duplicate_joins_only_add_once(self):
         first, second = interaction(1), interaction(1)
         await asyncio.gather(self.view.join.callback(first), self.view.join.callback(second))
-        self.assertEqual(self.view.player_ids, [1])
+        self.assertEqual(list(self.view.players), [1])
         self.assertEqual(first.message.edit.await_count + second.message.edit.await_count, 1)
 
     async def test_failed_roster_edits_restore_lobby_state(self):
@@ -215,14 +265,14 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         joining.message.edit.side_effect = RuntimeError("edit failed")
         with self.assertRaises(RuntimeError):
             await self.view.join.callback(joining)
-        self.assertEqual(self.view.player_ids, [])
+        self.assertEqual(list(self.view.players), [])
 
-        self.view.player_ids = [1, 2, 3]
+        set_players(self.view, [1, 2, 3])
         leaving = interaction(2)
         leaving.message.edit.side_effect = RuntimeError("edit failed")
         with self.assertRaises(RuntimeError):
             await self.view.leave.callback(leaving)
-        self.assertEqual(self.view.player_ids, [1, 2, 3])
+        self.assertEqual(list(self.view.players), [1, 2, 3])
 
         officer = interaction(10, officer=True)
         officer.message.edit.side_effect = RuntimeError("edit failed")
@@ -240,7 +290,7 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(not child.disabled for child in self.view.children))
 
     async def test_concurrent_assignments_publish_only_once(self):
-        self.view.player_ids = [1, 2, 3]
+        set_players(self.view, [1, 2, 3])
         first, second = interaction(10, officer=True), interaction(11, officer=True)
         await asyncio.gather(self.view.assign.callback(first), self.view.assign.callback(second))
         messages = [first.followup.send.await_args.args[0], second.followup.send.await_args.args[0]]
@@ -248,7 +298,7 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(message == "This lobby is closed." for message in messages), 1)
 
     async def test_large_announcement_is_split_on_table_boundaries(self):
-        self.view.player_ids = list(range(10**18, 10**18 + 80))
+        set_players(self.view, range(10**18, 10**18 + 80))
         officer = interaction(1, officer=True)
         await self.view.assign.callback(officer)
         messages = [call.args[0] for call in officer.followup.send.await_args_list]
@@ -258,10 +308,10 @@ class LobbyViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(f"**Table {number}**" in message for message in messages), 1)
 
     async def test_lobby_rejects_join_when_roster_would_be_too_long(self):
-        self.view.player_ids = list(range(10**18, 10**18 + 100))
+        set_players(self.view, range(10**18, 10**18 + 100))
         new_player = interaction(42)
         await self.view.join.callback(new_player)
-        self.assertNotIn(42, self.view.player_ids)
+        self.assertNotIn(42, self.view.players)
         self.assertIn("lobby is full", new_player.followup.send.await_args.args[0])
         new_player.message.edit.assert_not_awaited()
 

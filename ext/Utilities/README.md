@@ -16,12 +16,24 @@ an officer can also use `Assign Tables` to close the lobby and announce randomiz
 and seats, mentioning the players. Three-player tables use East, South, and
 West; four-player tables also use North.
 
+`Join` adds a player without a game-mode preference. `Join Sanma` and
+`Join Yonma` join with that preference or change an existing player's
+preference. Players added by a manager start without a preference and can
+choose one themselves.
+
+Assignment first maximizes the number of four-player (yonma) tables, then
+places players at tables matching their preferences where possible. Any
+remaining players fill the remaining seats, even if those seats do not match
+their preference. Players and seats are randomized; if preferences need to be
+strictly respected, use separate lobbies.
+
 The lobby creator or an officer can close it without assigning tables. A lobby
 also expires after one hour without any button interaction. Its roster and
 buttons remain visible, but the buttons no longer work.
 
 At least three players are needed. With five players, four are assigned to a
-table and one randomly selected player sits out. Otherwise, tables contain
+yonma table and one player sits out; yonma preferences are prioritized and
+ties are randomized. Otherwise, tables contain
 three or four players, maximizing the number of four-player tables.
 
 Every number of players greater than five can be partitioned into threes and
