@@ -1,98 +1,175 @@
 import asyncio
 import datetime
-import discord
 import logging
+
+import discord
+from discord import app_commands
 from discord.ext import commands, tasks
-from typing import *
-from .same_day_event import RecurringSameDayEvent
 
 from global_stuff import assert_getenv
 
-GUILD_ID                 = int(assert_getenv("guild_id"))
-ANNOUNCEMENTS_CHANNEL_ID = int(assert_getenv("announcements_channel_id"))
+from .calendar import CalendarEvent, fetch_events
+from .config import load_config
+from .store import EventStore
 
-excluded_dates = {
-    # datetime.date(2025, 9, 6)  # QCR local tournament 2025
-    # datetime.date(2026, 7, 11)  # Anime Ohio
-    datetime.date(2026, 12, 20),  # No meetup due to holidays
-    datetime.date(2026, 12, 26)  # No meetup due to holidays
-}
+GUILD_ID = int(assert_getenv("guild_id"))
+OFFICER_ROLE = assert_getenv("officer_role")
+CONFIG_FILE = "event_poster.toml"
+DATABASE_FILE = "event_poster.sqlite3"
 
-events = [
-    RecurringSameDayEvent(
-        starting_date=datetime.date(year=2025, month=7, day=12),
-        frequency=datetime.timedelta(weeks=4),
-        remind_before=datetime.timedelta(days=1),
-        name="Saturday Afternoon Riichi",
-        description="This is our 4-weekly Saturday meetup! No experience required -- we'll be happy to teach!",
-        start_time=datetime.time(hour=13),
-        end_time=datetime.time(hour=18),
-        location="Element Eatery (5350 Medpace Way, Cincinnati, OH 45227)",
-        excluded_dates=excluded_dates
-    ),
-    RecurringSameDayEvent(
-        starting_date=datetime.date(year=2025, month=7, day=6),
-        frequency=datetime.timedelta(weeks=2),
-        remind_before=datetime.timedelta(days=1),
-        name="Sunday Afternoon Riichi",
-        description="This is our biweekly Sunday meetup! No experience required -- we'll be happy to teach!",
-        start_time=datetime.time(hour=13),
-        end_time=datetime.time(hour=18),
-        location="Element Eatery (5350 Medpace Way, Cincinnati, OH 45227)",
-        excluded_dates=excluded_dates
-    )
-]
 
 class EventPoster(commands.Cog):
-    def __init__(self, bot: commands.Bot, events: List[RecurringSameDayEvent]):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.events = events
-        # the following are fetched in `self.async_setup()`
-        self.guild: discord.Guild = None
+        self.config = load_config(CONFIG_FILE)
+        self.store = EventStore(DATABASE_FILE)
+        self.lock = asyncio.Lock()
+        self.active_events: dict[str, tuple[CalendarEvent, discord.ScheduledEvent]] = {}
+        self.guild: discord.Guild | None = None
 
-    @tasks.loop(hours=12, reconnect=True)
-    async def try_post_events(self):
-        logging.info("Checking if any event needs to be posted...")
-        
-        curr_events = await self.guild.fetch_scheduled_events()
+    async def cog_load(self):
+        self.sync_loop.start()
+        self.reminder_loop.start()
 
-        for e in self.events:
-            # for each intended event, check if it's already posted on Discord.
-            # if already posted, reconcile the bot's internal state for reminder posting.
-            # if not already posted, post the event and set up reminders.
-            matching_events = [curr_event for curr_event in curr_events if curr_event.name == e.name]
-            if matching_events:
-                await e.reconcile_event_reminder(matching_events)
-                continue
+    async def cog_unload(self):
+        self.sync_loop.cancel()
+        self.reminder_loop.cancel()
+        async with self.lock:
+            self.store.close()
 
-            asyncio.create_task(e.post_next_event_and_schedule_reminder())
+    async def _sync(self) -> str:
+        async with self.lock:
+            self.active_events = {}
+            config = load_config(CONFIG_FILE)
+            self.config = config
+            if self.guild is None:
+                self.guild = self.bot.get_guild(GUILD_ID)
+            if self.guild is None:
+                raise RuntimeError(f"Configured guild {GUILD_ID} is not available")
+            for reminder in config.reminders.values():
+                if not isinstance(self.guild.get_channel(reminder.channel_id), discord.TextChannel):
+                    raise ValueError(f"Reminder channel {reminder.channel_id} is not a text channel in this guild")
+            now = datetime.datetime.now(datetime.UTC)
+            selected = await asyncio.to_thread(fetch_events, config, now)
+            discord_events = await self.guild.fetch_scheduled_events()
+            discord_by_id = {event.id: event for event in discord_events}
+            mappings = self.store.mappings(self.guild.id, config.calendar_id)
+            selected_ids = {event.occurrence_id for event in selected}
+            created = updated = removed = 0
 
-    async def async_setup(self):
+            for occurrence_id, mapping in mappings.items():
+                if occurrence_id in selected_ids:
+                    continue
+                existing = discord_by_id.get(mapping.discord_id)
+                if existing is not None and existing.start_time > now:
+                    await existing.delete(reason="Google Calendar event no longer selected")
+                    removed += 1
+                if (existing is None or existing.start_time > now
+                        or (existing.end_time is not None and existing.end_time <= now)):
+                    self.store.remove(self.guild.id, config.calendar_id, occurrence_id)
+
+            active = {}
+            for event in selected:
+                mapping = mappings.get(event.occurrence_id)
+                existing = discord_by_id.get(mapping.discord_id) if mapping else None
+                reminder_sent = mapping.reminder_sent if mapping else False
+                if existing is None:
+                    existing = await self.guild.create_scheduled_event(
+                        name=event.name,
+                        description=event.description,
+                        start_time=event.start,
+                        end_time=event.end,
+                        entity_type=discord.EntityType.external,
+                        privacy_level=discord.PrivacyLevel.guild_only,
+                        location=event.location,
+                        reason="Google Calendar sync",
+                    )
+                    self.store.save(self.guild.id, config.calendar_id, event.occurrence_id, existing.id, reminder_sent)
+                    created += 1
+                elif (existing.name != event.name or (existing.description or "") != event.description
+                      or existing.location != event.location or existing.start_time != event.start
+                      or existing.end_time != event.end):
+                    existing = await existing.edit(
+                        name=event.name, description=event.description, location=event.location,
+                        start_time=event.start, end_time=event.end, reason="Google Calendar sync"
+                    )
+                    updated += 1
+                active[event.occurrence_id] = (event, existing)
+
+            self.active_events = active
+            result = f"Calendar sync complete: {created} created, {updated} updated, {removed} removed."
+            logging.info(result)
+            return result
+
+    async def _send_due_reminders(self) -> None:
+        async with self.lock:
+            if self.guild is None:
+                return
+            now = datetime.datetime.now(datetime.UTC)
+            mappings = self.store.mappings(self.guild.id, self.config.calendar_id)
+            for occurrence_id, (event, scheduled_event) in self.active_events.items():
+                reminder = self.config.reminders.get(event.name)
+                mapping = mappings.get(occurrence_id)
+                if reminder is None or mapping is None or mapping.reminder_sent:
+                    continue
+                if now >= event.start or now < event.start - datetime.timedelta(minutes=reminder.minutes_before):
+                    continue
+                channel = self.guild.get_channel(reminder.channel_id)
+                if not isinstance(channel, discord.TextChannel):
+                    logging.error("Reminder channel %s is not a text channel in this guild", reminder.channel_id)
+                    continue
+                try:
+                    try:
+                        current = await self.guild.fetch_scheduled_event(scheduled_event.id)
+                    except discord.NotFound:
+                        logging.warning("Event %s no longer exists on Discord; sync before sending its reminder", occurrence_id)
+                        continue
+                    if current.status != discord.EventStatus.scheduled or current.start_time != event.start:
+                        logging.warning("Event %s changed on Discord; sync before sending its reminder", occurrence_id)
+                        continue
+                    await channel.send(
+                        reminder.message.format(event_name=current.name, event_url=current.url),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except (discord.HTTPException, OSError):
+                    logging.exception("Failed to check or send reminder for %s (%s)", event.name, occurrence_id)
+                    continue
+                self.store.save(self.guild.id, self.config.calendar_id, occurrence_id, scheduled_event.id, True)
+
+    @tasks.loop(hours=24, reconnect=True)
+    async def sync_loop(self):
+        try:
+            await self._sync()
+        except Exception:
+            logging.exception("Automatic Calendar sync failed")
+
+    @sync_loop.before_loop
+    async def before_sync_loop(self):
         await self.bot.wait_until_ready()
-        self.guild = self.bot.get_guild(GUILD_ID)
-        announcements_channel = self.guild.get_channel(ANNOUNCEMENTS_CHANNEL_ID)
-        
-        if announcements_channel is None:
-            raise Exception(f"Announcements channel ID specified ({ANNOUNCEMENTS_CHANNEL_ID}) but no channel found!")
-        elif not isinstance(announcements_channel, discord.TextChannel):
-            raise Exception(f"Announcements found (ID: {ANNOUNCEMENTS_CHANNEL_ID}) but it's not a text channel!")
-        
-        for e in self.events:
-            e.set_guild_and_channel(self.guild, announcements_channel)
 
-        self.try_post_events.start()
+    @tasks.loop(minutes=1, reconnect=True)
+    async def reminder_loop(self):
+        try:
+            await self._send_due_reminders()
+        except Exception:
+            logging.exception("Reminder check failed")
 
-    # ensure bot is ready before try_post_events is called
-    @try_post_events.before_loop
-    async def try_post_events_ready(self):
+    @reminder_loop.before_loop
+    async def before_reminder_loop(self):
         await self.bot.wait_until_ready()
 
-    @try_post_events.error
-    async def try_post_events_error(self, error):
-        logging.error(f"Error in posting events: {error}")
+    @app_commands.command(name="sync_events", description="Sync Google Calendar events and reload reminder settings.")
+    @app_commands.checks.has_role(OFFICER_ROLE)
+    async def sync_events(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await self._sync()
+        except Exception:
+            logging.exception("Manual Calendar sync failed")
+            await interaction.followup.send("Calendar sync failed. Check the bot log for details.", ephemeral=True)
+            return
+        await interaction.followup.send(result, ephemeral=True)
 
 async def setup(bot: commands.Bot):
-    logging.info(f"Loading cog `{EventPoster.__name__}`...")
-    instance = EventPoster(bot, events)
-    asyncio.create_task(instance.async_setup())
-    await bot.add_cog(instance, guild=discord.Object(id=GUILD_ID))
+    logging.info("Loading cog `%s`...", EventPoster.__name__)
+    await bot.add_cog(EventPoster(bot), guild=discord.Object(id=GUILD_ID))
