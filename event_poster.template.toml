@@ -1,0 +1,24 @@
+# Copy this file to event_poster.toml. Do not commit the real configuration.
+calendar_id = "your-calendar-id"
+lookahead_days = 365
+
+# Exclude events with these exact, case-sensitive Google Calendar names.
+excluded_names = [
+  "QCR Officer Meeting"
+]
+
+# Add one entry for each exact, case-sensitive Google Calendar event name
+# that needs a reminder.
+[[reminders]]
+event_name = "Sunday Afternoon Japanese Mahjong"
+channel_id = 1578231415701512232  # TEST Announcements Channel
+# channel_id = 1256017868961873941  # PROD Announcements Channel
+minutes_before = 1440
+message = "⏰ Reminder: **{event_name}** is coming up! We'll see you there!\nPlease RSVP in the event widget below:\n{event_url}"
+
+[[reminders]]
+event_name = "Saturday Afternoon Japanese Mahjong"
+channel_id = 1578231415701512232  # TEST Announcements Channel
+# channel_id = 1256017868961873941  # PROD Announcements Channel
+minutes_before = 1440
+message = "⏰ Reminder: **{event_name}** is coming up! We'll see you there!\nPlease RSVP in the event widget below:\n{event_url}"

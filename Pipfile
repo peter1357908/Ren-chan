@@ -7,5 +7,7 @@ name = "pypi"
 python-dotenv = "*"
 discord-py = "*"
 gspread = "*"
+google-auth = "*"
+requests = "*"
 
 [dev-packages]

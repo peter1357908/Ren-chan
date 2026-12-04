@@ -8,8 +8,8 @@ See [Running the bot](#running-the-bot) section on a "quick" start guide.
 
 ## Highlighted Functionalities
 1. manages recurring events
-    - creates each specified event if its next occurrence is missing
-    - posts a reminder some time before a recurring event's start.
+    - syncs the next occurrence of each Google Calendar series and upcoming one-off events to Discord
+    - optionally posts a configurable reminder for each series or individual event.
 1. manages club memberships through the `register` slash commands
     - supports self-registration and registration by admin.
 1. enables score tracking through the `enter_scores` slash commands
@@ -28,7 +28,9 @@ First, `cp config.template.env config.env`.
     - Bot Permissions:
         * General Permissions: Manage Roles, View Channels, Manage Events, Create Events
         * Text Permissions: Send Messages, Create Public Threads, Send Messages in Threads, Manage Messages, Manage Threads, Use External Emojis
-    - [Current Bot Invite URL](https://discord.com/oauth2/authorize?client_id=1264000694369910834&permissions=326686223360&integration_type=0&scope=bot)
+    - Current Bot Invite URLs (private; only usable by owners):
+        - [PROD](https://discord.com/oauth2/authorize?client_id=1264000694369910834&permissions=17927462202368&integration_type=0&scope=bot)
+        - [TEST](https://discord.com/oauth2/authorize?client_id=1578223948917772439&permissions=17927462202368&integration_type=0&scope=bot)
 1. fill in the `Discord Stuff` section of [config.env](config.env). The bot token can be obtained through (SETTINGS → Bot \[→ Reset Token\])
 
 ### Google Sheets Stuff
@@ -42,7 +44,15 @@ First, `cp config.template.env config.env`.
 1. fill in the `Ruleset Stuff` section of [config.env](config.env) -- should be pretty straightforward.
 
 ### Recurring Events
-1. update the [EventPoster cog](./ext/EventPoster/cog.py) with the appropriate recurring events you want the bot to manage. In the future, these will be configured in a config file instead.
+EventPoster syncs Google Calendar events to Discord and requires Python 3.11 or newer.
+
+1. In the Google Cloud project containing the service account, [enable the Google Calendar API](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com).
+1. In Google Calendar **Settings** → **Settings for my calendars** → **Shared with**, share the calendar with the service account email with **See event details** access. In **Integrate calendar**, copy the Calendar ID.
+1. Copy `event_poster.template.toml` to `event_poster.toml` and set `calendar_id`. EventPoster uses the same `gs_service_account.json` as Google Sheets. The service account needs read access only.
+1. Review `excluded_names` before starting the bot: all non-private calendar events within the lookahead are eligible by default. List exact, case-sensitive Google Calendar event names to exclude matching occurrences and one-off events. Events explicitly marked private are not posted.
+1. Configure or remove the template's `[[reminders]]` entries, including their Discord channel IDs.
+
+See the [EventPoster README](./ext/EventPoster/README.md) for configuration, sync behavior and recovery.
 
 ### OPTIONAL: Continuous Deployment
 This repo does contain a GitHub Actions workflow that automates deployment to a server via SSH. Follow the below stops to enable this CD pipeline.
@@ -66,15 +76,33 @@ This repo does contain a GitHub Actions workflow that automates deployment to a 
 #### Using continuous deployment
 1. Commit and push changes to `main`, or merge them into `main`. The [deployment workflow](./.github/workflows/deploy.yml) runs automatically, except when only the root `README.md` changes.
 1. Check the GitHub Actions run for success. The workflow runs [`deploy.sh`](./deploy/deploy.sh) on the server, which pulls the server checkout's configured branch, installs dependencies, and restarts the service.
-1. If slash commands were added or their inputs or outputs changed, the bot owner must send the regular Discord command `rc/sync` after deployment.
+1. If slash commands or their permissions were added or changed, the bot owner must send the regular Discord command `rc/sync` after deployment.
 
 The regular command `rc/restart` restarts the bot but does not pull changes; see [bot.py](./bot.py) for the admin commands.
 
 ## Running the bot
+
+### Production service
+The deployment scripts require a Linux host running systemd, Git, Python and Pipenv available to the service's login shell, and sudo access to install and manage the service. Run them as an existing deployment user, with the checkout at `/home/<user>/Ren-chan`, and the configured credentials and resources accessible to that user. The systemd unit uses that path for its working directory and logs; it does not use the script's checkout path if that differs.
+
 1. ensure you complete all steps in [the setup](#setting-up-the-bot).
 1. run `./deploy/deploy.sh` (see [repo structure](#repository-structure) for a breakdown of `deploy.sh`).
 1. **IF** this is your first time deploying the bot to a server, **OR IF** you made a change to the I/O of any slash commands, then you need to run the `rc/sync` regular command to sync the slash commands (just post this as a message in the server and ensure it's visible to the bot).
     - `rc/restart` is another convenient admin command to restart the bot. For all bot admin commands, check [bot.py](bot.py).
+
+The bot writes application logs to `logs/bot.log`, rotating at 5 MB with one backup. Service stdout and stderr go to the systemd journal, whose retention is managed by the host. View them with `journalctl -u "ren-chan@$(whoami).service" -f`.
+
+### Testing locally
+For temporary testing, use a separate checkout and follow [Setting up the bot](#setting-up-the-bot) to configure a separate Discord bot, server, Google Sheets and Google Calendar. Run the test bot in the foreground rather than as a systemd service.
+
+From the test checkout's root, with Python and Pipenv installed:
+```bash
+pipenv install --deploy --ignore-pipfile
+pipenv run python bot.py
+```
+
+Then, run `rc/sync` where applicable -- same as production usage.
+
 
 ## Repository Structure:
 - `bot.py`: entry point of the Discord bot. Does the following:
@@ -90,11 +118,12 @@ The regular command `rc/restart` restarts the bot but does not pull changes; see
         1. pulls from remote
         1. installs latest depdendencies according to `Pipfile.lock`
         1. sets up the service according to `ren-chan@.service` under the current user.
+    - `start_service.sh`: installs dependencies and starts or restarts the same service without pulling from remote.
     - `stop_service.sh`: stops the service (i.e., shuts down the bot)
     - `undeploy.sh`: stops and deletes the service, uninstalls the pip environment, and removes the log files.
 - `/ext/`: Discord bot extensions (each extension is a suite of slash commands and their helper functions)
-    - `EventPoster`: automates posting regular events and reminders for those events.
-    - `Utilities`: various utilities, including recording in-person games, managing club membership, etc.
+    - [`EventPoster`](./ext/EventPoster/README.md): automates posting regular events and reminders for those events.
+    - [`Utilities`](./ext/Utilities/README.md): various utilities, including recording in-person games, managing club membership, etc.
 
 ## Relevant Links / References
 - [Ronhorn](https://github.com/Longhorn-Riichi/Ronhorn)
