@@ -9,6 +9,7 @@ from typing import *
 from .config import *
 from .helpers import *
 from .lobby import LobbyView
+from .score_entry import ScoreEntryService, ScoreSubmission
 
 
 class Utilities(commands.Cog):
@@ -21,10 +22,12 @@ class Utilities(commands.Cog):
     @app_commands.command(name="lobby", description="Create a lobby for assigning players to tables.")
     @app_commands.describe(name="The name of the lobby.")
     async def lobby(self, interaction: Interaction, name: app_commands.Range[str, 1, 100] = "Leaderboard Games"):
-        view = LobbyView(name, OFFICER_ROLE, BOT_MAINTAINER_ID, interaction.user.id)
-        await interaction.response.send_message(
-            view.roster(), view=view, allowed_mentions=discord.AllowedMentions.none()
+        service = ScoreEntryService(
+            OFFICER_ROLE, ELDER_ROLE, BOT_MAINTAINER_ID, self._submit_lobby_scores,
+            SANMA_STARTING_POINTS, YONMA_STARTING_POINTS,
         )
+        view = LobbyView(name, OFFICER_ROLE, BOT_MAINTAINER_ID, interaction.user.id, service)
+        await interaction.response.send_message(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     # ===================================================
     # REGISTRATION LOGIC
@@ -169,6 +172,24 @@ class Utilities(commands.Cog):
     # ===================================================
     # SCORE ENTRY LOGIC
     # ===================================================
+    async def _submit_lobby_scores(self, submission: ScoreSubmission) -> str:
+        players = submission.players
+        scores = submission.scores
+        return await self._enter_scores(
+            leaderboard_type=submission.leaderboard,
+            game_length=submission.game_length,
+            player_east=players[0], score_east=scores[0],
+            player_south=players[1], score_south=scores[1],
+            player_west=players[2], score_west=scores[2],
+            player_north=players[3] if len(players) == 4 else None,
+            score_north=scores[3] if len(scores) == 4 else None,
+            leftover_points=submission.leftover,
+            chombo_east=submission.chombo[0],
+            chombo_south=submission.chombo[1],
+            chombo_west=submission.chombo[2],
+            chombo_north=submission.chombo[3],
+        )
+
     async def _enter_scores(
         self,
         leaderboard_type: str,

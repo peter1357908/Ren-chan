@@ -5,9 +5,9 @@ name = "pypi"
 
 [packages]
 python-dotenv = "*"
-discord-py = "*"
 gspread = "*"
 google-auth = "*"
 requests = "*"
+discord-py = "==2.7.1"
 
 [dev-packages]

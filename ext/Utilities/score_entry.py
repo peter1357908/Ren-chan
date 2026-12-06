@@ -1,0 +1,439 @@
+"""Reusable private score-entry forms and table selector."""
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Literal
+
+import discord
+
+
+SEATS = ("East", "South", "West", "North")
+# Match the range of Discord slash-command INTEGER options.
+MAX_DISCORD_INTEGER = 2**53 - 1
+GameLength = Literal["Hanchan", "Tonpuu"]
+Leaderboard = Literal["Club Leaderboard", "Friendly Leaderboard"]
+
+
+@dataclass(frozen=True)
+class ScoreSubmission:
+    leaderboard: Leaderboard
+    game_length: GameLength
+    players: tuple[discord.Member, ...]
+    scores: tuple[int, ...]
+    leftover: int
+    chombo: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class ScoreEntryService:
+    officer_role: str
+    elder_role: str
+    maintainer_id: int
+    submit: Callable[[ScoreSubmission], Awaitable[str]]
+    sanma_starting_points: int
+    yonma_starting_points: int
+
+    def authorized(self, user: discord.User | discord.Member) -> bool:
+        # TODO: Allow other users to submit pending officer/elder approval.
+        return isinstance(user, discord.Member) and any(
+            role.name in (self.officer_role, self.elder_role) for role in user.roles
+        )
+
+
+@dataclass
+class ScoreDraft:
+    service: ScoreEntryService
+    owner_id: int
+    seats: list[str]
+    scores: list[str] = field(default_factory=lambda: ["", "", "", ""])
+    length: str = ""
+    leftover: str = "0"
+    chombo: list[str] = field(default_factory=lambda: ["0", "0", "0", "0"])
+    revision: int = 0
+    attempted: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+async def check_access(interaction: discord.Interaction, service: ScoreEntryService, owner_id: int | None = None) -> bool:
+    if owner_id is not None and interaction.user.id != owner_id:
+        await interaction.response.send_message("This score entry belongs to another user.", ephemeral=True)
+        return False
+    if not service.authorized(interaction.user):
+        await interaction.response.send_message("Only officers or elders can enter scores.", ephemeral=True)
+        return False
+    return True
+
+
+def parse_seats(draft: ScoreDraft) -> tuple[int, ...]:
+    count = 4 if draft.seats[3].strip() else 3
+    ids = []
+    for seat, value in zip(SEATS[:count], draft.seats[:count]):
+        match = re.fullmatch(r"(?:<@!?(\d+)>|(\d+))", value.strip())
+        if not match:
+            raise ValueError(f"{seat} must be a Discord user ID or user mention.")
+        ids.append(int(match.group(1) or match.group(2)))
+    if len(set(ids)) != count:
+        raise ValueError("Each seat must have a different player.")
+    return tuple(ids)
+
+
+def parse_integer(value: str, label: str) -> int:
+    try:
+        number = int(value.strip())
+    except ValueError:
+        raise ValueError(f"{label} must be an integer.") from None
+    if not -MAX_DISCORD_INTEGER <= number <= MAX_DISCORD_INTEGER:
+        raise ValueError(f"{label} is outside Discord's supported integer range.")
+    return number
+
+
+def parse_scores(draft: ScoreDraft) -> tuple[GameLength, tuple[int, ...]]:
+    length = draft.length.strip().casefold()
+    if length not in ("hanchan", "tonpuu"):
+        raise ValueError("Game length must be Hanchan or Tonpuu.")
+    count = 4 if draft.seats[3].strip() else 3
+    if count == 3 and draft.scores[3].strip():
+        raise ValueError("Leave the North score blank for Sanma.")
+    scores = []
+    for seat, value in zip(SEATS[:count], draft.scores[:count]):
+        score = parse_integer(value, f"{seat}'s score")
+        if score % 100:
+            raise ValueError(f"{seat}'s score must be a multiple of 100.")
+        scores.append(score)
+    return ("Hanchan" if length == "hanchan" else "Tonpuu"), tuple(scores)
+
+
+def parse_adjustments(draft: ScoreDraft) -> tuple[int, tuple[int, int, int, int]]:
+    leftover = parse_integer(draft.leftover.strip() or "0", "Leftover points")
+    counts = [parse_integer(value.strip() or "0", f"{seat} chombo count")
+              for seat, value in zip(SEATS, draft.chombo)]
+    if any(count < 0 for count in counts):
+        raise ValueError("Chombo counts cannot be negative.")
+    if not draft.seats[3].strip() and counts[3]:
+        raise ValueError("Leave the North chombo count blank or zero for Sanma.")
+    return leftover, (counts[0], counts[1], counts[2], counts[3])
+
+
+def review_draft(draft: ScoreDraft) -> tuple[str, list[str]]:
+    """Build the private review and collect errors without discarding entered values."""
+    errors = []
+    try:
+        parse_seats(draft)
+    except ValueError as error:
+        errors.append(str(error))
+    try:
+        _, scores = parse_scores(draft)
+    except ValueError as error:
+        scores = ()
+        if str(error) not in errors:
+            errors.append(str(error))
+    try:
+        leftover, _ = parse_adjustments(draft)
+    except ValueError as error:
+        errors.append(str(error))
+        try:
+            leftover = parse_integer(draft.leftover.strip() or "0", "Leftover points")
+        except ValueError:
+            leftover = None
+
+    mode = "Yonma" if draft.seats[3].strip() else "Sanma"
+    if scores and leftover is not None:
+        starting_points = (draft.service.yonma_starting_points if mode == "Yonma"
+                           else draft.service.sanma_starting_points)
+        expected = len(scores) * starting_points
+        total = sum(scores) + leftover
+        difference = total - expected
+        if difference:
+            errors.append(f"Total is {abs(difference):,} points {'over' if difference > 0 else 'short'} "
+                          f"(scores plus leftover: {total:,}; expected: {expected:,}).")
+
+    def display(value: str) -> str:
+        return discord.utils.escape_mentions(discord.utils.escape_markdown(value.strip())) or "not entered"
+
+    lines = [f"**{mode} {display(draft.length)}**"]
+    for seat, player, score, count in zip(SEATS, draft.seats, draft.scores, draft.chombo):
+        if (seat == "North" and not player.strip() and not score.strip()
+                and count.strip() in ("", "0")):
+            continue
+        player_text = f"<@{player.strip()}>" if player.strip().isdigit() else display(player)
+        lines.append(f"{seat}: {player_text} — score: {display(score)}, chombo: {display(count.strip() or '0')}")
+    lines.append(f"Leftover points: {display(draft.leftover.strip() or '0')}")
+    if errors:
+        lines.append("**Fix before submitting:**\n" + "\n".join(f"- {error}" for error in errors))
+    else:
+        lines.append("Scores and leftover points add up. Choose a leaderboard to submit.")
+    return "\n".join(lines), errors
+
+
+class ScoreModal(discord.ui.Modal):
+    def __init__(self, draft: ScoreDraft, title: str):
+        super().__init__(title=title, timeout=900)
+        self.draft = draft
+        self.revision = draft.revision
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logging.error("Score entry modal failed", exc_info=(type(error), error, error.__traceback__))
+        message = f"Score entry failed. Please contact <@{self.draft.service.maintainer_id}>."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+    async def next_step(self, interaction: discord.Interaction, step: str, error: str | None = None) -> None:
+        text = f"{error} Use the button to retry." if error else "Continue to the next step."
+        await interaction.response.send_message(text, view=ScoreStepView(self.draft, step), ephemeral=True)
+
+    async def can_update(self, interaction: discord.Interaction) -> bool:
+        if not await check_access(interaction, self.draft.service, self.draft.owner_id):
+            return False
+        if self.revision != self.draft.revision or self.draft.attempted:
+            await interaction.response.send_message(
+                "This form is outdated or the entry has already been submitted. Use the latest review.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def show_review(self, interaction: discord.Interaction) -> None:
+        summary, errors = review_draft(self.draft)
+        await interaction.response.send_message(
+            summary, view=ScoreConfirmationView(self.draft, errors), ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class SeatsModal(ScoreModal):
+    def __init__(self, draft: ScoreDraft):
+        super().__init__(draft, "Players and seats")
+        self.inputs: list[discord.ui.UserSelect] = []
+        for seat, value in zip(SEATS, draft.seats):
+            item = discord.ui.UserSelect(
+                placeholder=f"Select {seat} player",
+                required=seat != "North",
+                min_values=0 if seat == "North" else 1,
+                default_values=[discord.Object(id=int(value))] if value else [],
+            )
+            self.inputs.append(item)
+            self.add_item(discord.ui.Label(text=seat, component=item))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.can_update(interaction):
+            return
+        if any(any(not isinstance(player, (discord.Member, discord.User)) for player in item.values)
+               for item in self.inputs):
+            await self.next_step(interaction, "seats", "Could not resolve a selected player. Please select them again.")
+            return
+        self.draft.seats = [str(item.values[0].id) if item.values else "" for item in self.inputs]
+        self.draft.revision += 1
+        await self.show_review(interaction)
+
+
+class ScoresModal(ScoreModal):
+    def __init__(self, draft: ScoreDraft):
+        super().__init__(draft, "Scores and game length")
+        self.inputs = []
+        seat_count = 4 if draft.seats[3].strip() or draft.scores[3].strip() else 3
+        for seat, value in zip(SEATS[:seat_count], draft.scores[:seat_count]):
+            item = discord.ui.TextInput(default=value, required=seat != "North" or bool(draft.seats[3].strip()),
+                                        max_length=20)
+            self.inputs.append(item)
+            self.add_item(discord.ui.Label(text=f"{seat} score", component=item))
+        self.length_input = discord.ui.Select(
+            placeholder="Select game length",
+            options=[discord.SelectOption(label=length, value=length, default=length.casefold() == draft.length.casefold())
+                     for length in ("Hanchan", "Tonpuu")],
+            required=True,
+        )
+        self.add_item(discord.ui.Label(text="Game length", component=self.length_input))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.can_update(interaction):
+            return
+        self.draft.scores = [item.value for item in self.inputs] + [""] * (4 - len(self.inputs))
+        self.draft.length = self.length_input.values[0]
+        self.draft.revision += 1
+        await self.show_review(interaction)
+
+
+class AdjustmentsModal(ScoreModal):
+    def __init__(self, draft: ScoreDraft):
+        super().__init__(draft, "Leftover points and chombo")
+        self.leftover_input = discord.ui.TextInput(default=draft.leftover, required=False, max_length=20)
+        self.add_item(discord.ui.Label(text="Leftover points", component=self.leftover_input))
+        self.inputs = []
+        for seat, value in zip(SEATS, draft.chombo):
+            item = discord.ui.TextInput(default=value, required=False, max_length=20)
+            self.inputs.append(item)
+            self.add_item(discord.ui.Label(text=f"{seat} chombo count", component=item))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.can_update(interaction):
+            return
+        self.draft.leftover = self.leftover_input.value
+        self.draft.chombo = [item.value for item in self.inputs]
+        self.draft.revision += 1
+        await self.show_review(interaction)
+
+
+class ScoreView(discord.ui.View):
+    def __init__(self, draft: ScoreDraft):
+        super().__init__(timeout=900)
+        self.draft = draft
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await check_access(interaction, self.draft.service, self.draft.owner_id)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        logging.error("Score entry interaction failed", exc_info=(type(error), error, error.__traceback__))
+        message = (
+            f"Score entry failed and may have been partially saved. "
+            f"Check the leaderboard before retrying and contact <@{self.draft.service.maintainer_id}>."
+            if self.draft.attempted else
+            f"Score entry failed. Please contact <@{self.draft.service.maintainer_id}>."
+        )
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+class ScoreStepView(ScoreView):
+    def __init__(self, draft: ScoreDraft, step: str):
+        super().__init__(draft)
+        self.step = step
+
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
+    async def continue_entry(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        modals = {"seats": SeatsModal, "scores": ScoresModal, "adjustments": AdjustmentsModal}
+        await interaction.response.send_modal(modals[self.step](self.draft))
+
+
+class ScoreConfirmationView(ScoreView):
+    def __init__(self, draft: ScoreDraft, errors: list[str] | None = None):
+        super().__init__(draft)
+        self.revision = draft.revision
+        if errors is None:
+            _, errors = review_draft(draft)
+        self.club.disabled = self.friendly.disabled = bool(errors) or draft.attempted
+
+    async def submit_scores(self, interaction: discord.Interaction, leaderboard: Leaderboard) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.draft.lock:
+            if self.revision != self.draft.revision:
+                await interaction.followup.send(
+                    "This review is outdated. Continue from the latest score-entry form.",
+                    ephemeral=True,
+                )
+                return
+            if self.draft.attempted:
+                await interaction.followup.send(
+                    "This entry has already been submitted or may have partially failed. Check the leaderboard before retrying.",
+                    ephemeral=True,
+                )
+                return
+            _, errors = review_draft(self.draft)
+            if errors:
+                await interaction.followup.send(
+                    "Fix the issues shown in the review before submitting.", ephemeral=True,
+                )
+                return
+            if interaction.guild is None:
+                await interaction.followup.send("Score entry requires a server.", ephemeral=True)
+                return
+            if interaction.channel is None:
+                await interaction.followup.send("Cannot find the channel for the score announcement.", ephemeral=True)
+                return
+            ids = parse_seats(self.draft)
+            length, scores = parse_scores(self.draft)
+            leftover, chombo = parse_adjustments(self.draft)
+            players = []
+            for player_id in ids:
+                try:
+                    players.append(await interaction.guild.fetch_member(player_id))
+                except discord.NotFound:
+                    await interaction.followup.send(
+                        f"Player <@{player_id}> is not a server member. Edit the seats and try again.",
+                        ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+            if self.revision != self.draft.revision:
+                await interaction.followup.send(
+                    "This review is outdated. Continue from the latest score-entry form.",
+                    ephemeral=True,
+                )
+                return
+            submission = ScoreSubmission(leaderboard, length, tuple(players), scores, leftover, chombo)
+            self.draft.attempted = True
+            response = await self.draft.service.submit(submission)
+            if response.startswith("Error:"):
+                self.draft.attempted = False
+                await interaction.followup.send(response, ephemeral=True)
+                return
+            await interaction.channel.send(
+                response, suppress_embeds=True,
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+            )
+            await interaction.followup.send("Scores submitted.", ephemeral=True)
+
+    @discord.ui.button(label="Submit to Club", style=discord.ButtonStyle.primary)
+    async def club(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.submit_scores(interaction, "Club Leaderboard")
+
+    @discord.ui.button(label="Submit to Friendly", style=discord.ButtonStyle.primary)
+    async def friendly(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.submit_scores(interaction, "Friendly Leaderboard")
+
+    @discord.ui.button(label="Edit players", style=discord.ButtonStyle.secondary)
+    async def edit_seats(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.open_edit(interaction, SeatsModal)
+
+    @discord.ui.button(label="Edit scores", style=discord.ButtonStyle.secondary)
+    async def edit_scores(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.open_edit(interaction, ScoresModal)
+
+    @discord.ui.button(label="Edit chombo / leftovers", style=discord.ButtonStyle.secondary)
+    async def edit_adjustments(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.open_edit(interaction, AdjustmentsModal)
+
+    async def open_edit(self, interaction: discord.Interaction, modal: type[ScoreModal]) -> None:
+        if self.revision != self.draft.revision or self.draft.attempted:
+            await interaction.response.send_message(
+                "This review is outdated or the entry has already been submitted. Use the latest review.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(modal(self.draft))
+
+
+class TableScoreSelect(discord.ui.Select):
+    def __init__(self, tables: dict[int, list[int]], service: ScoreEntryService):
+        super().__init__(
+            placeholder="Select a table to enter scores",
+            options=[discord.SelectOption(label=f"Table {number}", value=str(number)) for number in tables],
+        )
+        self.tables = tables
+        self.service = service
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await check_access(interaction, self.service):
+            return
+        players = self.tables[int(self.values[0])]
+        seats = [str(player_id) for player_id in players]
+        seats.extend([""] * (4 - len(seats)))
+        draft = ScoreDraft(self.service, interaction.user.id, seats)
+        await interaction.response.send_modal(ScoresModal(draft))
+
+
+class TableScoreView(discord.ui.View):
+    def __init__(self, tables: dict[int, list[int]], service: ScoreEntryService):
+        super().__init__(timeout=24 * 60 * 60)
+        self.add_item(TableScoreSelect(tables, service))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        logging.error("Table selector failed", exc_info=(type(error), error, error.__traceback__))
+        if interaction.response.is_done():
+            await interaction.followup.send("Could not start score entry. Please contact the bot maintainer.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Could not start score entry. Please contact the bot maintainer.", ephemeral=True)

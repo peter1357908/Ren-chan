@@ -11,9 +11,9 @@ Use `/lobby` to create a lobby, optionally specifying a name (default:
 does not apply to you, the bot replies privately. The lobby creator or an
 officer can use `Add Others` to add another user or `Remove Others` to remove
 a player. Both menus show server users; removing someone not in the lobby is
-rejected. The roster labels the menus in their displayed order. The creator or
-an officer can also use `Assign Tables` to close the lobby and announce randomized tables
-and seats, mentioning the players. Three-player tables use East, South, and
+rejected. Each menu has a label above it. The creator or
+an officer can also use `Assign Tables` to announce randomized tables and
+seats, mentioning the players, then close the lobby. Three-player tables use East, South, and
 West; four-player tables also use North.
 
 `Join` adds a player without a game-mode preference. `Join Sanma` and
@@ -47,7 +47,36 @@ be partitioned; adding a table of 3 gives a partition for the original number.
 
 Lobbies are held in memory. After the bot restarts, create a new lobby; buttons
 on old lobby messages no longer work. Discord's message-size limit also limits
-the number of players that fit in a lobby.
+the number of players that fit in a lobby. If an announcement fails, the lobby
+stays open; check the channel for partially posted assignments before retrying.
+If closing the lobby fails after announcements are sent, it may also remain open.
 
-Run the lobby tests from the repository root with
+## Entering scores from assigned tables
+
+Each assignment announcement has a table selector for officers and elders.
+Select a table and enter its scores and game length. A private review shows
+the assigned players, scores, chombo counts, and leftover points, with buttons
+to edit any of them or submit to the Club or Friendly leaderboard. Chombo and
+leftover points default to zero. Game mode is inferred from whether a North
+player is selected; East, South, and West are required.
+
+The review shows score-total discrepancies, including how many points are
+short or over, and disables submission until validation errors are corrected.
+Scores and chombo remain attached to their seats when players change. If North
+is removed, clear any North score and chombo before submitting a sanma game.
+Errors are private; a successful score announcement is public.
+
+Each selection starts a separate entry, so coordinate with other officers to
+avoid recording the same game twice. If a submission reports a possible
+failure, check both leaderboard worksheets before retrying: the two writes
+are not atomic.
+
+The selector remains active for 24 hours after its last interaction while the
+bot is running. Like lobbies, it does not survive bot restarts. The existing
+score-entry slash commands remain available.
+
+Future work: reuse the score-entry forms for games without lobby assignments,
+and allow other members to submit scores for officer/elder approval.
+
+Run the utility tests from the repository root with
 `python -m unittest discover -s ext/Utilities/tests`.

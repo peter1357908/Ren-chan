@@ -4,6 +4,7 @@ import logging
 import discord
 
 from .lobby_assignments import GameMode, LobbyPlayer, assign_tables
+from .score_entry import ScoreEntryService, TableScoreView
 
 
 SEATS = ("East", "South", "West", "North")
@@ -11,16 +12,26 @@ MESSAGE_LIMIT = 2000  # set to the Discord message content limit
 # See: https://docs.discord.com/developers/resources/message#create-message
 
 
-class LobbyView(discord.ui.View):
-    def __init__(self, name: str, officer_role: str, maintainer_id: int, creator_id: int):
+class LobbyView(discord.ui.LayoutView):
+    roster_display = discord.ui.TextDisplay("Loading lobby...")
+    join_row = discord.ui.ActionRow()
+    manage_row = discord.ui.ActionRow()
+    add_label = discord.ui.TextDisplay("**Add Others**")
+    add_row = discord.ui.ActionRow()
+    remove_label = discord.ui.TextDisplay("**Remove Others**")
+    remove_row = discord.ui.ActionRow()
+
+    def __init__(self, name: str, officer_role: str, maintainer_id: int, creator_id: int, score_service: ScoreEntryService):
         super().__init__(timeout=3600)
         self.name = discord.utils.escape_mentions(name)
         self.officer_role = officer_role
         self.maintainer_id = maintainer_id
         self.creator_id = creator_id
+        self.score_service = score_service
         self.players: dict[int, LobbyPlayer] = {}
         self.closed = False
         self.lock = asyncio.Lock()
+        self.roster_display.content = self.roster()
 
     def roster(self) -> str:
         status = " (closed)" if self.closed else ""
@@ -28,10 +39,7 @@ class LobbyView(discord.ui.View):
             f"<@{player.discord_id}>" + (f" - {player.preference}" if player.preference else "")
             for player in self.players.values()
         )
-        return (
-            f"**Lobby: {self.name}**{status}\n**Players: {len(self.players)}**\n{players or 'No players yet.'}"
-            "\n\n**Menus:** top = Add Others; bottom = Remove Others"
-        )
+        return f"**Lobby: {self.name}**{status}\n**Players: {len(self.players)}**\n{players or 'No players yet.'}"
 
     def can_manage(self, user: discord.User | discord.Member) -> bool:
         return user.id == self.creator_id or (
@@ -44,13 +52,20 @@ class LobbyView(discord.ui.View):
         # the original message's allowed-mentions setting.
         if interaction.message is None:
             raise RuntimeError("Lobby interaction has no message.")
-        await interaction.message.edit(
-            content=self.roster(), view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
+        previous = self.roster_display.content
+        self.roster_display.content = self.roster()
+        updated = False
+        try:
+            await interaction.message.edit(view=self, allowed_mentions=discord.AllowedMentions.none())
+            updated = True
+        finally:
+            if not updated:
+                self.roster_display.content = previous
 
     async def close_lobby(self, interaction: discord.Interaction) -> None:
         self.closed = True
-        for child in self.children:
+        controls = [child for child in self.walk_children() if isinstance(child, (discord.ui.Button, discord.ui.UserSelect))]
+        for child in controls:
             child.disabled = True
         updated = False
         try:
@@ -59,7 +74,7 @@ class LobbyView(discord.ui.View):
         finally:
             if not updated:
                 self.closed = False
-                for child in self.children:
+                for child in controls:
                     child.disabled = False
         self.stop()
 
@@ -67,7 +82,12 @@ class LobbyView(discord.ui.View):
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
     ) -> None:
         logging.error("Lobby interaction failed", exc_info=(type(error), error, error.__traceback__))
-        if self.closed:
+        if item is self.assign and not self.closed:
+            message = (
+                "Table assignment could not be completed. The lobby is still open, but assignments may already "
+                f"have been posted. Check the channel before trying again, or contact <@{self.maintainer_id}>."
+            )
+        elif self.closed:
             message = f"The lobby is closed, but the table announcement may be incomplete. Please contact <@{self.maintainer_id}>."
         else:
             message = f"An error occurred while updating the lobby. Please contact an officer or <@{self.maintainer_id}>."
@@ -134,7 +154,7 @@ class LobbyView(discord.ui.View):
                 if not updated:
                     self.players[player_id] = previous
 
-    @discord.ui.button(label="Join", style=discord.ButtonStyle.success, row=0)
+    @join_row.button(label="Join", style=discord.ButtonStyle.success)
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -145,15 +165,15 @@ class LobbyView(discord.ui.View):
             else:
                 await self.add_player(interaction, interaction.user.id)
 
-    @discord.ui.button(label="Join Sanma", style=discord.ButtonStyle.secondary, row=0)
+    @join_row.button(label="Join Sanma", style=discord.ButtonStyle.secondary)
     async def join_sanma(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.join_with_preference(interaction, "Sanma")
 
-    @discord.ui.button(label="Join Yonma", style=discord.ButtonStyle.secondary, row=0)
+    @join_row.button(label="Join Yonma", style=discord.ButtonStyle.secondary)
     async def join_yonma(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.join_with_preference(interaction, "Yonma")
 
-    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Add Others", row=2)
+    @add_row.select(cls=discord.ui.UserSelect, placeholder="Add Others")
     async def add_others(self, interaction: discord.Interaction, select: discord.ui.UserSelect) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -166,7 +186,7 @@ class LobbyView(discord.ui.View):
             else:
                 await self.add_player(interaction, select.values[0].id)
 
-    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Remove Others", row=3)
+    @remove_row.select(cls=discord.ui.UserSelect, placeholder="Remove Others")
     async def remove_others(self, interaction: discord.Interaction, select: discord.ui.UserSelect) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -179,7 +199,7 @@ class LobbyView(discord.ui.View):
             else:
                 await self.remove_player(interaction, select.values[0].id)
 
-    @discord.ui.button(label="Leave", style=discord.ButtonStyle.secondary, row=1)
+    @manage_row.button(label="Leave", style=discord.ButtonStyle.secondary)
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -190,7 +210,7 @@ class LobbyView(discord.ui.View):
             else:
                 await self.remove_player(interaction, interaction.user.id)
 
-    @discord.ui.button(label="Assign Tables", style=discord.ButtonStyle.primary, row=1)
+    @manage_row.button(label="Assign Tables", style=discord.ButtonStyle.primary)
     async def assign(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
@@ -208,31 +228,37 @@ class LobbyView(discord.ui.View):
                 return
 
             tables, sitting_out = assign_tables(list(self.players.values()))
-            await self.close_lobby(interaction)
 
-            sections = [
-                f"**Table {number}**\n" + "\n".join(
+            messages: list[tuple[str, dict[int, list[int]]]] = [
+                (f"**Table assignments: {self.name}**", {})
+            ]
+            for number, table in enumerate(tables, start=1):
+                section = f"**Table {number}**\n" + "\n".join(
                     f"{seat}: <@{player_id}>" for seat, player_id in zip(SEATS, table)
                 )
-                for number, table in enumerate(tables, start=1)
-            ]
-            if sitting_out:
-                sections.append(f"**Sitting out:** <@{sitting_out[0]}>")
-
-            messages = [f"**Table assignments: {self.name}**"]
-            for section in sections:
-                if len(messages[-1]) + len(section) + 2 > MESSAGE_LIMIT:
-                    messages.append(section)
+                content, message_tables = messages[-1]
+                if len(content) + len(section) + 2 > MESSAGE_LIMIT or len(message_tables) == 25:
+                    messages.append((section, {number: table}))
                 else:
-                    messages[-1] += f"\n\n{section}"
+                    message_tables[number] = table
+                    messages[-1] = (f"{content}\n\n{section}", message_tables)
+            if sitting_out:
+                section = f"**Sitting out:** <@{sitting_out[0]}>"
+                content, message_tables = messages[-1]
+                if len(content) + len(section) + 2 > MESSAGE_LIMIT:
+                    messages.append((section, {}))
+                else:
+                    messages[-1] = (f"{content}\n\n{section}", message_tables)
 
-            for message in messages:
+            for message, message_tables in messages:
                 await interaction.followup.send(
                     message,
                     allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                    view=TableScoreView(message_tables, self.score_service) if message_tables else discord.utils.MISSING,
                 )
+            await self.close_lobby(interaction)
 
-    @discord.ui.button(label="Close Lobby", style=discord.ButtonStyle.danger, row=1)
+    @manage_row.button(label="Close Lobby", style=discord.ButtonStyle.danger)
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         async with self.lock:
