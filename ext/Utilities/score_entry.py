@@ -196,9 +196,14 @@ class ScoreModal(discord.ui.Modal):
         else:
             await interaction.response.send_message(message, ephemeral=True)
 
-    async def next_step(self, interaction: discord.Interaction, step: str, error: str | None = None) -> None:
-        text = f"{error} Use the button to retry." if error else "Continue to the next step."
-        await interaction.response.send_message(text, view=ScoreStepView(self.draft, step), ephemeral=True)
+    async def next_step(
+        self, interaction: discord.Interaction, step: str, error: str | None = None, *,
+        initial_seats: bool = False,
+    ) -> None:
+        text = f"{error} Use the button to retry." if error else "Players selected. Enter scores and game length."
+        await interaction.response.send_message(
+            text, view=ScoreStepView(self.draft, step, initial_seats=initial_seats), ephemeral=True,
+        )
 
     async def can_update(self, interaction: discord.Interaction) -> bool:
         if not await check_access(interaction, self.draft.owner_id):
@@ -211,20 +216,26 @@ class ScoreModal(discord.ui.Modal):
             return False
         return True
 
-    async def show_review(self, interaction: discord.Interaction) -> None:
+    async def show_review(self, interaction: discord.Interaction, *, update_step: bool = False) -> None:
         summary, errors = review_draft(self.draft)
         view = ScoreConfirmationView(self.draft, errors, self.draft.service.authorized(interaction.user))
         if not self.draft.service.authorized(interaction.user):
             summary += "\nOnly officers or elders can submit to the Club Leaderboard."
-        await interaction.response.send_message(
-            summary, view=view, ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        if update_step and interaction.message is not None:
+            await interaction.response.edit_message(
+                content=summary, view=view, allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await interaction.response.send_message(
+                summary, view=view, ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
 
 class SeatsModal(ScoreModal):
-    def __init__(self, draft: ScoreDraft):
+    def __init__(self, draft: ScoreDraft, *, initial: bool = False):
         super().__init__(draft, "Players and seats")
+        self.initial = initial
         self.inputs: list[discord.ui.UserSelect] = []
         for seat, value in zip(SEATS, draft.seats):
             item = discord.ui.UserSelect(
@@ -241,19 +252,31 @@ class SeatsModal(ScoreModal):
             return
         if any(any(not isinstance(player, (discord.Member, discord.User)) for player in item.values)
                for item in self.inputs):
-            await self.next_step(interaction, "seats", "Could not resolve a selected player. Please select them again.")
+            await self.next_step(
+                interaction, "seats", "Could not resolve a selected player. Please select them again.",
+                initial_seats=self.initial,
+            )
             return
         self.draft.seats = [str(item.values[0].id) if item.values else "" for item in self.inputs]
         for item in self.inputs:
             for player in item.values:
                 self.draft.names[player.id] = player.display_name
         self.draft.revision += 1
-        await self.show_review(interaction)
+        if self.initial:
+            try:
+                parse_seats(self.draft)
+            except ValueError as error:
+                await self.next_step(interaction, "seats", str(error), initial_seats=True)
+                return
+            await self.next_step(interaction, "scores")
+        else:
+            await self.show_review(interaction)
 
 
 class ScoresModal(ScoreModal):
-    def __init__(self, draft: ScoreDraft):
+    def __init__(self, draft: ScoreDraft, *, update_step: bool = False):
         super().__init__(draft, "Scores and game length")
+        self.update_step = update_step
         self.inputs = []
         seat_count = 4 if draft.seats[3].strip() or draft.scores[3].strip() else 3
         for index, (seat, value) in enumerate(zip(SEATS[:seat_count], draft.scores[:seat_count])):
@@ -275,7 +298,7 @@ class ScoresModal(ScoreModal):
         self.draft.scores = [item.value for item in self.inputs] + [""] * (4 - len(self.inputs))
         self.draft.length = self.length_input.values[0]
         self.draft.revision += 1
-        await self.show_review(interaction)
+        await self.show_review(interaction, update_step=self.update_step)
 
 
 class AdjustmentsModal(ScoreModal):
@@ -321,14 +344,25 @@ class ScoreView(discord.ui.View):
 
 
 class ScoreStepView(ScoreView):
-    def __init__(self, draft: ScoreDraft, step: str):
+    def __init__(self, draft: ScoreDraft, step: str, *, initial_seats: bool = False):
         super().__init__(draft)
         self.step = step
+        self.initial_seats = initial_seats
+        self.continue_entry.label = {
+            "seats": "Select players",
+            "scores": "Enter scores",
+            "adjustments": "Edit chombo / leftovers",
+        }[step]
 
     @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
     async def continue_entry(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        modals = {"seats": SeatsModal, "scores": ScoresModal, "adjustments": AdjustmentsModal}
-        await interaction.response.send_modal(modals[self.step](self.draft))
+        if self.step == "seats":
+            modal = SeatsModal(self.draft, initial=self.initial_seats)
+        elif self.step == "scores":
+            modal = ScoresModal(self.draft, update_step=True)
+        else:
+            modal = AdjustmentsModal(self.draft)
+        await interaction.response.send_modal(modal)
 
 
 class ScoreConfirmationView(ScoreView):
@@ -422,7 +456,7 @@ class ScoreConfirmationView(ScoreView):
                     )
                 else:
                     report_message = await interaction.channel.send(
-                        response, suppress_embeds=True, allowed_mentions=allowed_mentions,
+                        report, suppress_embeds=True, allowed_mentions=allowed_mentions,
                     )
             except Exception:
                 logging.exception("Could not post score report")

@@ -9,7 +9,7 @@ from typing import *
 from .config import *
 from .helpers import *
 from .lobby import LobbyView
-from .score_entry import ScoreEntryService, ScoreSubmission
+from .score_entry import ScoreDraft, ScoreEntryService, ScoreSubmission, SeatsModal
 from .sheets import run_sheet_operation
 
 
@@ -20,14 +20,16 @@ class Utilities(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    def _score_entry_service(self) -> ScoreEntryService:
+        return ScoreEntryService(
+            OFFICER_ROLE, ELDER_ROLE, BOT_MAINTAINER_ID, self._submit_scores,
+            SANMA_STARTING_POINTS, YONMA_STARTING_POINTS,
+        )
+
     @app_commands.command(name="lobby", description="Create a lobby for assigning players to tables.")
     @app_commands.describe(name="The name of the lobby.")
     async def lobby(self, interaction: Interaction, name: app_commands.Range[str, 1, 100] = "Mahjong Lobby"):
-        service = ScoreEntryService(
-            OFFICER_ROLE, ELDER_ROLE, BOT_MAINTAINER_ID, self._submit_lobby_scores,
-            SANMA_STARTING_POINTS, YONMA_STARTING_POINTS,
-        )
-        view = LobbyView(name, OFFICER_ROLE, BOT_MAINTAINER_ID, interaction.user.id, service)
+        view = LobbyView(name, OFFICER_ROLE, BOT_MAINTAINER_ID, interaction.user.id, self._score_entry_service())
         await interaction.response.send_message(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     # ===================================================
@@ -169,7 +171,7 @@ class Utilities(commands.Cog):
     # ===================================================
     # SCORE ENTRY LOGIC
     # ===================================================
-    async def _submit_lobby_scores(self, submission: ScoreSubmission) -> str:
+    async def _submit_scores(self, submission: ScoreSubmission) -> str:
         players = submission.players
         scores = submission.scores
         return await self._enter_scores(
@@ -289,104 +291,10 @@ class Utilities(commands.Cog):
 
         return score_printout
 
-    @app_commands.command(name="enter_scores_club", description=f"Enter scores for a club game. Only usable by @{OFFICER_ROLE} and @{ELDER_ROLE}.")
-    @app_commands.describe(
-        game_length="Hanchan or tonpuu?",
-        player_east="The East player you want to record the score for.",
-        score_east="Score for East player.",
-        player_south="The South player you want to record the score for.",
-        score_south="Score for South player.",
-        player_west="The West player you want to record the score for.",
-        score_west="Score for West player.",
-        player_north="The North player (if Yonma) you want to record the score for.",
-        score_north="Score for North player (if Yonma).",
-        leftover_points="(optional) Leftover points (e.g., leftover riichi sticks).",
-        chombo_east="The number of chombo East player committed",
-        chombo_south="The number of chombo South player committed",
-        chombo_west="The number of chombo West player committed",
-        chombo_north="The number of chombo North player committed")
-    @app_commands.checks.has_any_role(OFFICER_ROLE, ELDER_ROLE)
-    async def enter_scores_club(
-        self,
-        interaction: Interaction,
-        game_length: Literal["Hanchan", "Tonpuu"],
-        player_east: discord.Member, score_east: int,
-        player_south: discord.Member, score_south: int,
-        player_west: discord.Member, score_west: int,
-        player_north: discord.Member | None = None, score_north: int | None = None,
-        leftover_points: int = 0,
-        chombo_east: int = 0,
-        chombo_south: int = 0,
-        chombo_west: int = 0,
-        chombo_north: int = 0
-    ) -> None:
-
-        await interaction.response.defer()
-
-        response = await self._enter_scores(
-            leaderboard_type="Club Leaderboard",
-            game_length=game_length,
-            player_east=player_east, score_east=score_east,
-            player_south=player_south, score_south=score_south,
-            player_west=player_west, score_west=score_west,
-            player_north=player_north, score_north=score_north,
-            leftover_points=leftover_points,
-            chombo_east=chombo_east,
-            chombo_south=chombo_south,
-            chombo_west=chombo_west,
-            chombo_north=chombo_north
-        )
-
-        await interaction.followup.send(content=response, suppress_embeds=True)
-
-    @app_commands.command(name="enter_scores_friendly", description=f"Enter scores for an IRL friendly game, starting with the East player.")
-    @app_commands.describe(
-        game_length="Hanchan or tonpuu?",
-        player_east="The East player you want to record the score for.",
-        score_east="Score for East player.",
-        player_south="The South player you want to record the score for.",
-        score_south="Score for South player.",
-        player_west="The West player you want to record the score for.",
-        score_west="Score for West player.",
-        player_north="The North player (if Yonma) you want to record the score for.",
-        score_north="Score for North player (if Yonma).",
-        leftover_points="(optional) Leftover points (e.g., leftover riichi sticks).",
-        chombo_east="The number of chombo East player committed",
-        chombo_south="The number of chombo South player committed",
-        chombo_west="The number of chombo West player committed",
-        chombo_north="The number of chombo North player committed")
-    async def enter_scores_friendly(
-        self,
-        interaction: Interaction,
-        game_length: Literal["Hanchan", "Tonpuu"],
-        player_east: discord.Member, score_east: int,
-        player_south: discord.Member, score_south: int,
-        player_west: discord.Member, score_west: int,
-        player_north: discord.Member | None = None, score_north: int | None = None,
-        leftover_points: int = 0,
-        chombo_east: int = 0,
-        chombo_south: int = 0,
-        chombo_west: int = 0,
-        chombo_north: int = 0
-    ) -> None:
-
-        await interaction.response.defer()
-
-        response = await self._enter_scores(
-            leaderboard_type="Friendly Leaderboard",
-            game_length=game_length,
-            player_east=player_east, score_east=score_east,
-            player_south=player_south, score_south=score_south,
-            player_west=player_west, score_west=score_west,
-            player_north=player_north, score_north=score_north,
-            leftover_points=leftover_points,
-            chombo_east=chombo_east,
-            chombo_south=chombo_south,
-            chombo_west=chombo_west,
-            chombo_north=chombo_north
-        )
-
-        await interaction.followup.send(content=response, suppress_embeds=True)
+    @app_commands.command(name="enter_game_result", description="Enter scores for a game.")
+    async def enter_game_result(self, interaction: Interaction) -> None:
+        draft = ScoreDraft(self._score_entry_service(), interaction.user.id, ["", "", "", ""])
+        await interaction.response.send_modal(SeatsModal(draft, initial=True))
 
         
 

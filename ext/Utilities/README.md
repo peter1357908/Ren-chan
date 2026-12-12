@@ -91,12 +91,22 @@ lobby channel to post and update these messages.
 The selector remains active for 24 hours after its last interaction while the
 bot is running. Its table statuses and duplicate-submission protection are
 in-memory only and do not survive a bot restart or selector expiry. The existing
-score-entry slash commands remain available.
+`/enter_game_result` command remains available for games without an assignment.
+
+## Entering scores without a lobby
+
+Use `/enter_game_result` to select players and seats, then use the private
+`Enter scores` button to open the scores and game-length form. The private
+prompt is replaced by the review after the form is submitted. East, South, and
+West are required; North is optional. The same review, editing controls,
+validation, and leaderboard permissions used by lobby entries apply. On
+success, the bot posts a report in the channel showing who entered the scores
+and mentioning the players.
 
 The reusable forms and per-message table state live in
 [score_entry.py](./score_entry.py). A table is reserved only during submission,
 not while a draft is being edited. Score validation and spreadsheet writes
-continue through `_submit_lobby_scores` and `_enter_scores` in [cog.py](./cog.py).
+continue through `_submit_scores` and `_enter_scores` in [cog.py](./cog.py).
 
 Runtime Sheets operations use [sheets.py](./sheets.py) to serialize access to
 the shared client and run blocking calls in a worker thread. The client in
@@ -108,8 +118,7 @@ can remain reserved until the selector expires; check both worksheets before
 entering that game's scores another way. Client initialization still runs
 during startup.
 
-Future work: reuse the score-entry forms for games without lobby assignments,
-and allow other members to submit Club scores for officer/elder approval.
+Future work: allow other members to submit Club scores for officer/elder approval.
 
 Run the utility tests from the repository root with
 `python -m unittest discover -s ext/Utilities/tests`.

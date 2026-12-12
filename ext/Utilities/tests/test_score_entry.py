@@ -1,7 +1,10 @@
 import asyncio
+import importlib.util
+import sys
 import unittest
 from collections import namedtuple
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import discord
@@ -27,11 +30,12 @@ def interaction(user_id=1, role="Officer"):
     return SimpleNamespace(
         user=user,
         response=SimpleNamespace(
-            send_message=AsyncMock(), send_modal=AsyncMock(), defer=AsyncMock(),
+            send_message=AsyncMock(), edit_message=AsyncMock(), send_modal=AsyncMock(), defer=AsyncMock(),
             is_done=MagicMock(return_value=True),
         ),
         followup=SimpleNamespace(send=AsyncMock()),
         channel=SimpleNamespace(send=AsyncMock()),
+        message=None,
         guild=SimpleNamespace(
             fetch_member=AsyncMock(side_effect=lambda player_id: SimpleNamespace(id=player_id)),
             get_member=lambda player_id: SimpleNamespace(display_name=NAMES[player_id]) if player_id in NAMES else None,
@@ -67,6 +71,7 @@ def select_players(modal, ids):
     for item, player_id in zip(modal.inputs, ids):
         member = MagicMock(spec=discord.Member)
         member.id = player_id
+        member.display_name = f"Player {player_id}"
         item._values = [member] if player_id is not None else []
 
 
@@ -74,6 +79,128 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.submit = AsyncMock(return_value="Scores saved: <@10>")
         self.service = ScoreEntryService("Officer", "Elder", 123, self.submit, 35000, 25000)
+
+    async def test_enter_game_result_command_opens_empty_seats_and_submits_manual_games(self):
+        config = ModuleType("ext.Utilities.config")
+        config.OFFICER_ROLE = "Officer"
+        config.ELDER_ROLE = "Elder"
+        config.BOT_MAINTAINER_ID = 123
+        config.MAX_NAME_LEN = 30
+        config.SANMA_STARTING_POINTS = 35000
+        config.YONMA_STARTING_POINTS = 25000
+        helpers = ModuleType("ext.Utilities.helpers")
+        path = Path(__file__).resolve().parents[1] / "cog.py"
+        spec = importlib.util.spec_from_file_location("ext.Utilities._test_cog", path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"ext.Utilities.config": config, "ext.Utilities.helpers": helpers}):
+            spec.loader.exec_module(module)
+
+        commands = {command.name: command for command in module.Utilities.__cog_app_commands__}
+        self.assertIn("enter_game_result", commands)
+        self.assertNotIn("enter_scores_club", commands)
+        self.assertNotIn("enter_scores_friendly", commands)
+        self.assertEqual(commands["enter_game_result"].parameters, [])
+
+        for ids, role, leaderboard, score in (
+            ([10, 11, 12, None], None, "Friendly Leaderboard", "35000"),
+            ([10, 11, 12, 13], "Elder", "Club Leaderboard", "25000"),
+        ):
+            with self.subTest(leaderboard=leaderboard):
+                cog = module.Utilities(MagicMock())
+                cog._enter_scores = AsyncMock(return_value="Scores saved: <@10>")
+                user = interaction(role=role)
+                await commands["enter_game_result"].callback(cog, user)
+                seats = user.response.send_modal.await_args.args[0]
+                self.assertIsInstance(seats, SeatsModal)
+                self.assertEqual(seats.draft.seats, ["", "", "", ""])
+                self.assertIsNone(seats.draft.table_view)
+                select_players(seats, ids)
+                await seats.on_submit(user)
+                step = user.response.send_message.await_args.kwargs["view"]
+                self.assertTrue(user.response.send_message.await_args.kwargs["ephemeral"])
+                self.assertEqual(user.response.send_message.await_args.args[0],
+                                 "Players selected. Enter scores and game length.")
+                self.assertEqual(step.continue_entry.label, "Enter scores")
+                user.response.send_message.reset_mock()
+                await step.continue_entry.callback(user)
+                scores = user.response.send_modal.await_args.args[0]
+                self.assertIsInstance(scores, ScoresModal)
+                user.response.send_message.assert_not_awaited()
+                self.assertEqual(len(scores.inputs), 3 if ids[3] is None else 4)
+                for item in scores.inputs:
+                    enter(item, score)
+                if ids[3] is not None:
+                    enter(scores.inputs[0], "24000")
+                scores.length_input._values = ["Hanchan"]
+                user.message = SimpleNamespace()
+                await scores.on_submit(user)
+                review = user.response.edit_message.await_args.kwargs["view"]
+                self.assertFalse(user.response.edit_message.await_args.kwargs["allowed_mentions"].users)
+                user.response.send_message.assert_not_awaited()
+                if ids[3] is not None:
+                    self.assertTrue(review.club.disabled)
+                    await review.edit_adjustments.callback(user)
+                    adjustments = user.response.send_modal.await_args.args[0]
+                    enter(adjustments.leftover_input, "1000")
+                    enter(adjustments.inputs[0], "1")
+                    await adjustments.on_submit(user)
+                    review = user.response.send_message.await_args.kwargs["view"]
+                self.assertEqual(review.club.disabled, role is None)
+                self.assertFalse(review.friendly.disabled)
+                await review.submit_scores(user, leaderboard)
+                result = cog._enter_scores.await_args.kwargs
+                self.assertEqual(result["leaderboard_type"], leaderboard)
+                self.assertEqual(result["player_east"].id, 10)
+                self.assertEqual(result["player_south"].id, 11)
+                self.assertEqual(result["player_west"].id, 12)
+                self.assertEqual(result["player_north"].id if result["player_north"] else None, ids[3])
+                self.assertEqual(result["score_north"], 25000 if ids[3] is not None else None)
+                self.assertEqual(result["leftover_points"], 1000 if ids[3] is not None else 0)
+                self.assertEqual(result["chombo_east"], 1 if ids[3] is not None else 0)
+                self.assertEqual(user.channel.send.await_args.args[0], "Entered by <@1>\nScores saved: <@10>")
+
+    async def test_initial_seat_retry_still_continues_to_scores(self):
+        for ids, error in (([10, 10, 12, None], "different player"), ([None, 11, 12, None], "East must be")):
+            with self.subTest(ids=ids):
+                draft = ScoreDraft(self.service, 1, ["", "", "", ""])
+                modal = SeatsModal(draft, initial=True)
+                user = interaction()
+                select_players(modal, ids)
+                await modal.on_submit(user)
+                self.assertIn(error, user.response.send_message.await_args.args[0])
+                step = user.response.send_message.await_args.kwargs["view"]
+                self.assertEqual(step.continue_entry.label, "Select players")
+                await step.continue_entry.callback(user)
+                retry = user.response.send_modal.await_args.args[0]
+                self.assertTrue(retry.initial)
+                select_players(retry, [10, 11, 12, None])
+                await retry.on_submit(user)
+                step = user.response.send_message.await_args.kwargs["view"]
+                await step.continue_entry.callback(user)
+                self.assertIsInstance(user.response.send_modal.await_args.args[0], ScoresModal)
+
+    async def test_table_score_modal_does_not_replace_assignment_message(self):
+        draft = ScoreDraft(self.service, 1, ["10", "11", "12", ""])
+        modal = ScoresModal(draft)
+        user = interaction()
+        user.message = SimpleNamespace()
+        for item in modal.inputs:
+            enter(item, "35000")
+        modal.length_input._values = ["Hanchan"]
+        await modal.on_submit(user)
+        user.response.edit_message.assert_not_awaited()
+        self.assertTrue(user.response.send_message.await_args.kwargs["ephemeral"])
+
+    async def test_score_step_without_source_message_sends_private_review(self):
+        draft = ScoreDraft(self.service, 1, ["10", "11", "12", ""])
+        modal = ScoresModal(draft, update_step=True)
+        user = interaction()
+        for item in modal.inputs:
+            enter(item, "35000")
+        modal.length_input._values = ["Hanchan"]
+        await modal.on_submit(user)
+        user.response.edit_message.assert_not_awaited()
+        self.assertTrue(user.response.send_message.await_args.kwargs["ephemeral"])
 
     async def test_table_selector_opens_scores_with_assigned_seats_and_player_names(self):
         view = TableScoreView({3: [10, 11, 12], 4: [20, 21, 22, 23]}, self.service)
