@@ -7,14 +7,15 @@ interactions to [lobby.py](./lobby.py) and table assignment to
 ## Lobby
 
 Use `/lobby` to create a lobby, optionally specifying a name (default:
-`Leaderboard Games`). `Join` and `Leave` update the shared roster; if an action
+`Mahjong Lobby`). `Join` and `Leave` update the shared roster; if an action
 does not apply to you, the bot replies privately. The lobby creator or an
 officer can use `Add Others` to add another user or `Remove Others` to remove
 a player. Both menus show server users; removing someone not in the lobby is
 rejected. Each menu has a label above it. The creator or
 an officer can also use `Assign Tables` to announce randomized tables and
-seats, mentioning the players, then close the lobby. Three-player tables use East, South, and
-West; four-player tables also use North.
+seats, mentioning the players, then close the lobby. Each assignment message
+links back to the original lobby through its name. Three-player tables use East,
+South, and West; four-player tables also use North.
 
 `Join` adds a player without a game-mode preference. `Join Sanma` and
 `Join Yonma` join with that preference or change an existing player's
@@ -50,33 +51,65 @@ on old lobby messages no longer work. Discord's message-size limit also limits
 the number of players that fit in a lobby. If an announcement fails, the lobby
 stays open; check the channel for partially posted assignments before retrying.
 If closing the lobby fails after announcements are sent, it may also remain open.
+Assignments can span multiple messages to fit Discord's content and select-menu
+limits; each message owns the selector and score state for its own tables.
 
 ## Entering scores from assigned tables
 
-Each assignment announcement has a table selector for officers and elders.
-Select a table and enter its scores and game length. A private review shows
-the assigned players, scores, chombo counts, and leftover points, with buttons
-to edit any of them or submit to the Club or Friendly leaderboard. Chombo and
-leftover points default to zero. Game mode is inferred from whether a North
-player is selected; East, South, and West are required.
+Each assignment announcement has a table selector that anyone can use. Select
+a table and enter its scores and game length; score fields show the seat and
+the player's server display name, shortened to 20 characters. A private review
+shows the assigned players, scores, chombo counts, and leftover points, with
+buttons to edit any of them or submit the scores. Anyone can submit to the
+Friendly leaderboard; only officers and elders can submit to the Club
+leaderboard. Chombo and leftover points default to zero. Game mode is inferred
+from whether a North player is selected; East, South, and West are required.
 
 The review shows score-total discrepancies, including how many points are
 short or over, and disables submission until validation errors are corrected.
 Scores and chombo remain attached to their seats when players change. If North
 is removed, clear any North score and chombo before submitting a sanma game.
-Errors are private; a successful score announcement is public.
+Errors are private.
 
-Each selection starts a separate entry, so coordinate with other officers to
-avoid recording the same game twice. If a submission reports a possible
-failure, check both leaderboard worksheets before retrying: the two writes
-are not atomic.
+A successful submission is reported as a reply to the assignment message,
+showing the table number and who entered the scores; the table's players are
+mentioned. The assignment message is then updated with a `Recorded` link to the
+report, and the selector shows that table as recorded. Several people may open
+the same table at once. Only one submission can run for that table at a time;
+after it succeeds, later selections and submissions are rejected. A submission
+rejected by score validation leaves the table open.
+
+If the score-writing operation raises an exception, the table is marked
+`Check required` and can no longer be entered from the selector. The bot cannot
+determine whether a failed Sheets request was applied: the game row and score
+rows are separate, non-atomic writes. Check both worksheets and resolve any
+partial entry before retrying with a score-entry command. If the score write
+succeeds but the report fails, the table remains recorded without a report
+link. The bot needs permission to send messages and read message history in the
+lobby channel to post and update these messages.
 
 The selector remains active for 24 hours after its last interaction while the
-bot is running. Like lobbies, it does not survive bot restarts. The existing
+bot is running. Its table statuses and duplicate-submission protection are
+in-memory only and do not survive a bot restart or selector expiry. The existing
 score-entry slash commands remain available.
 
+The reusable forms and per-message table state live in
+[score_entry.py](./score_entry.py). A table is reserved only during submission,
+not while a draft is being edited. Score validation and spreadsheet writes
+continue through `_submit_lobby_scores` and `_enter_scores` in [cog.py](./cog.py).
+
+Runtime Sheets operations use [sheets.py](./sheets.py) to serialize access to
+the shared client and run blocking calls in a worker thread. The client in
+[config.py](./config.py) uses 10-second connect and 30-second read timeouts per
+request, not a deadline for the entire multi-request operation. Cancellation
+does not stop a request already running in a thread: the lock remains held
+until that operation finishes. If a submission task is cancelled, the table
+can remain reserved until the selector expires; check both worksheets before
+entering that game's scores another way. Client initialization still runs
+during startup.
+
 Future work: reuse the score-entry forms for games without lobby assignments,
-and allow other members to submit scores for officer/elder approval.
+and allow other members to submit Club scores for officer/elder approval.
 
 Run the utility tests from the repository root with
 `python -m unittest discover -s ext/Utilities/tests`.

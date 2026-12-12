@@ -1,13 +1,13 @@
 import asyncio
 import logging
+import re
 
 import discord
 
 from .lobby_assignments import GameMode, LobbyPlayer, assign_tables
-from .score_entry import ScoreEntryService, TableScoreView
+from .score_entry import ScoreEntryService, TableScoreView, table_message, table_message_length
 
 
-SEATS = ("East", "South", "West", "North")
 MESSAGE_LIMIT = 2000  # set to the Discord message content limit
 # See: https://docs.discord.com/developers/resources/message#create-message
 
@@ -227,35 +227,43 @@ class LobbyView(discord.ui.LayoutView):
                 await interaction.followup.send("At least three players are required to assign tables.", ephemeral=True)
                 return
 
+            channel = interaction.channel
+            if not isinstance(channel, discord.abc.Messageable):
+                await interaction.followup.send("Cannot send table assignments in this channel.", ephemeral=True)
+                return
+            if interaction.message is None:
+                await interaction.followup.send("Cannot find the original lobby message.", ephemeral=True)
+                return
+
             tables, sitting_out = assign_tables(list(self.players.values()))
 
-            messages: list[tuple[str, dict[int, list[int]]]] = [
-                (f"**Table assignments: {self.name}**", {})
+            name = re.sub(r"([\\\[\]_*~`|])", r"\\\1", self.name)
+            heading = f"**Table assignments: [{name}](<{interaction.message.jump_url}>)**"
+            messages: list[tuple[str, dict[int, list[int]], str]] = [
+                (heading, {}, "")
             ]
             for number, table in enumerate(tables, start=1):
-                section = f"**Table {number}**\n" + "\n".join(
-                    f"{seat}: <@{player_id}>" for seat, player_id in zip(SEATS, table)
-                )
-                content, message_tables = messages[-1]
-                if len(content) + len(section) + 2 > MESSAGE_LIMIT or len(message_tables) == 25:
-                    messages.append((section, {number: table}))
+                intro, message_tables, _ = messages[-1]
+                candidate = {**message_tables, number: table}
+                if len(message_tables) == 25 or table_message_length(intro, candidate) > MESSAGE_LIMIT:
+                    messages.append((heading, {number: table}, ""))
                 else:
                     message_tables[number] = table
-                    messages[-1] = (f"{content}\n\n{section}", message_tables)
             if sitting_out:
                 section = f"**Sitting out:** <@{sitting_out[0]}>"
-                content, message_tables = messages[-1]
-                if len(content) + len(section) + 2 > MESSAGE_LIMIT:
-                    messages.append((section, {}))
+                intro, message_tables, _ = messages[-1]
+                if table_message_length(intro, message_tables, section) > MESSAGE_LIMIT:
+                    messages.append((heading, {}, section))
                 else:
-                    messages[-1] = (f"{content}\n\n{section}", message_tables)
+                    messages[-1] = (intro, message_tables, section)
 
-            for message, message_tables in messages:
-                await interaction.followup.send(
-                    message,
-                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
-                    view=TableScoreView(message_tables, self.score_service) if message_tables else discord.utils.MISSING,
-                )
+            allowed_mentions = discord.AllowedMentions(everyone=False, roles=False, users=True)
+            for intro, message_tables, outro in messages:
+                if message_tables:
+                    view = TableScoreView(message_tables, self.score_service, intro, outro)
+                    view.message = await channel.send(view.content(), allowed_mentions=allowed_mentions, view=view)
+                else:
+                    await channel.send(table_message(intro, {}, outro), allowed_mentions=allowed_mentions)
             await self.close_lobby(interaction)
 
     @manage_row.button(label="Close Lobby", style=discord.ButtonStyle.danger)

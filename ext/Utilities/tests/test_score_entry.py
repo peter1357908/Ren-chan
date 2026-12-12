@@ -32,8 +32,31 @@ def interaction(user_id=1, role="Officer"):
         ),
         followup=SimpleNamespace(send=AsyncMock()),
         channel=SimpleNamespace(send=AsyncMock()),
-        guild=SimpleNamespace(fetch_member=AsyncMock(side_effect=lambda player_id: SimpleNamespace(id=player_id))),
+        guild=SimpleNamespace(
+            fetch_member=AsyncMock(side_effect=lambda player_id: SimpleNamespace(id=player_id)),
+            get_member=lambda player_id: SimpleNamespace(display_name=NAMES[player_id]) if player_id in NAMES else None,
+        ),
     )
+
+
+NAMES = {10: "Alice", 11: "A very long display name here", 20: "Dora"}
+
+
+def assignment_view(service, tables):
+    view = TableScoreView(tables, service, "**Table assignments: Games**")
+    view.message = MagicMock(spec=discord.Message)
+    view.message.reply = AsyncMock(return_value=SimpleNamespace(jump_url="https://discord.com/channels/1/2/3"))
+    return view
+
+
+def table_draft(view, number, user_id=1):
+    seats = [str(player_id) for player_id in view.tables[number].players]
+    seats.extend([""] * (4 - len(seats)))
+    draft = ScoreDraft(view.service, user_id, seats, table_view=view, table_number=number)
+    draft.length = "Hanchan"
+    count = len(view.tables[number].players)
+    draft.scores = ["35000"] * 3 + [""] if count == 3 else ["25000"] * 4
+    return draft
 
 
 def enter(input_field, value):
@@ -52,25 +75,23 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
         self.submit = AsyncMock(return_value="Scores saved: <@10>")
         self.service = ScoreEntryService("Officer", "Elder", 123, self.submit, 35000, 25000)
 
-    async def test_table_selector_opens_scores_with_assigned_seats_and_checks_permission(self):
+    async def test_table_selector_opens_scores_with_assigned_seats_and_player_names(self):
         view = TableScoreView({3: [10, 11, 12], 4: [20, 21, 22, 23]}, self.service)
         self.assertEqual(view.timeout, 86400)
         select = view.children[0]
         with patch.object(discord.ui.Select, "values", new_callable=PropertyMock) as values:
             values.return_value = ["3"]
-            denied = interaction(role=None)
-            await select.callback(denied)
-            denied.response.send_message.assert_awaited_once()
-            denied.response.send_modal.assert_not_awaited()
-
-            elder = interaction(role="Elder")
+            elder = interaction(role=None)
             await select.callback(elder)
             modal = elder.response.send_modal.await_args.args[0]
             self.assertIsInstance(modal, ScoresModal)
             self.assertEqual(modal.draft.seats, ["10", "11", "12", ""])
+            self.assertIs(modal.draft.table_view, view)
+            self.assertEqual(modal.draft.table_number, 3)
             components = modal.to_dict()["components"]
             self.assertEqual([component["label"] for component in components],
-                             ["East score", "South score", "West score", "Game length"])
+                             ["East score — Alice", "South score — A very long display…", "West score", "Game length"])
+            self.assertTrue(all(len(component["label"]) <= 45 for component in components))
             seats = SeatsModal(modal.draft)
             components = seats.to_dict()["components"]
             self.assertEqual([component["label"] for component in components], ["East", "South", "West", "North"])
@@ -330,15 +351,147 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
         draft.chombo[0] = str(2**53 - 1)
         self.assertEqual(parse_adjustments(draft)[1][0], 2**53 - 1)
 
-    async def test_owner_and_role_checked_before_score_entry(self):
+    async def test_owner_checked_and_only_officers_or_elders_submit_to_club(self):
         draft = ScoreDraft(self.service, 1, ["10", "11", "12", ""])
+        draft.length = "Hanchan"
+        draft.scores = ["35000", "35000", "35000", ""]
         view = ScoreConfirmationView(draft)
         other = interaction(user_id=2)
         self.assertFalse(await view.interaction_check(other))
         self.assertTrue(other.response.send_message.await_args.kwargs["ephemeral"])
-        former_officer = interaction(role=None)
-        self.assertFalse(await view.interaction_check(former_officer))
+
+        member = interaction(role=None)
+        self.assertTrue(await view.interaction_check(member))
+        self.assertTrue(ScoreConfirmationView(draft, can_submit_club=False).club.disabled)
+        self.assertFalse(ScoreConfirmationView(draft, can_submit_club=False).friendly.disabled)
+        await view.submit_scores(member, "Club Leaderboard")
+        self.assertIn("Only officers or elders", member.followup.send.await_args.args[0])
         self.submit.assert_not_awaited()
+        await view.submit_scores(member, "Friendly Leaderboard")
+        self.assertEqual(self.submit.await_args.args[0].leaderboard, "Friendly Leaderboard")
+
+    async def test_review_for_member_disables_club_submission(self):
+        draft = ScoreDraft(self.service, 1, ["10", "11", "12", ""])
+        user = interaction(role=None)
+        scores = ScoresModal(draft)
+        for item in scores.inputs:
+            enter(item, "35000")
+        scores.length_input._values = ["Hanchan"]
+        await scores.on_submit(user)
+        review = user.response.send_message.await_args.kwargs["view"]
+        self.assertTrue(review.club.disabled)
+        self.assertFalse(review.friendly.disabled)
+        self.assertIn("Only officers or elders", user.response.send_message.await_args.args[0])
+
+    async def test_table_report_replies_to_assignment_and_marks_table_recorded(self):
+        view = assignment_view(self.service, {1: [10, 11, 12], 2: [20, 21, 22, 23]})
+        user = interaction(user_id=5, role=None)
+        await ScoreConfirmationView(table_draft(view, 2, 5)).submit_scores(user, "Friendly Leaderboard")
+        report = view.message.reply.await_args
+        self.assertEqual(report.args[0], "**Table 2** · Entered by <@5>\nScores saved: <@10>")
+        self.assertEqual([player.id for player in report.kwargs["allowed_mentions"].users], [20, 21, 22, 23])
+        self.assertFalse(report.kwargs["mention_author"])
+        user.channel.send.assert_not_awaited()
+        self.assertEqual(view.tables[2].status, "recorded")
+        edit = view.message.edit.await_args.kwargs
+        self.assertIn("**Table 2** · [Recorded](<https://discord.com/channels/1/2/3>)", edit["content"])
+        self.assertIs(edit["view"], view)
+        self.assertFalse(edit["allowed_mentions"].users)
+        self.assertEqual([option.label for option in view.select.options], ["Table 1", "Table 2 — Recorded"])
+
+        with patch.object(discord.ui.Select, "values", new_callable=PropertyMock) as values:
+            values.return_value = ["2"]
+            late = interaction(user_id=6)
+            await view.select.callback(late)
+            self.assertIn("already been recorded", late.response.send_message.await_args.args[0])
+            late.response.send_modal.assert_not_awaited()
+
+    async def test_only_one_draft_can_record_a_table(self):
+        view = assignment_view(self.service, {1: [10, 11, 12]})
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def submit(submission):
+            started.set()
+            await resume.wait()
+            return "Scores saved"
+
+        self.submit.side_effect = submit
+        first, second = interaction(user_id=1), interaction(user_id=2)
+        first_view = ScoreConfirmationView(table_draft(view, 1, 1))
+        second_view = ScoreConfirmationView(table_draft(view, 1, 2))
+        task = asyncio.create_task(first_view.submit_scores(first, "Club Leaderboard"))
+        await started.wait()
+        await second_view.submit_scores(second, "Club Leaderboard")
+        self.assertIn("being submitted", second.followup.send.await_args.args[0])
+        resume.set()
+        await task
+        await second_view.submit_scores(second, "Club Leaderboard")
+        self.assertIn("already been recorded", second.followup.send.await_args.args[0])
+        self.submit.assert_awaited_once()
+
+    async def test_table_returns_to_open_after_validation_error_and_needs_check_after_failure(self):
+        view = assignment_view(self.service, {1: [10, 11, 12]})
+        user = interaction()
+        self.submit.return_value = "Error: invalid"
+        await ScoreConfirmationView(table_draft(view, 1)).submit_scores(user, "Club Leaderboard")
+        self.assertEqual(view.tables[1].status, "open")
+        view.message.edit.assert_not_awaited()
+
+        self.submit.side_effect = RuntimeError("sheet failed")
+        with self.assertRaises(RuntimeError):
+            await ScoreConfirmationView(table_draft(view, 1)).submit_scores(user, "Club Leaderboard")
+        self.assertEqual(view.tables[1].status, "check")
+        self.assertIn("**Table 1** · Check required", view.message.edit.await_args.kwargs["content"])
+        self.assertEqual(view.select.options[0].label, "Table 1 — Check required")
+
+    async def test_cancelled_submission_does_not_allow_duplicate_submission(self):
+        view = assignment_view(self.service, {1: [10, 11, 12]})
+        started = asyncio.Event()
+
+        async def submit(submission):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.submit.side_effect = submit
+        task = asyncio.create_task(
+            ScoreConfirmationView(table_draft(view, 1)).submit_scores(interaction(), "Club Leaderboard")
+        )
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(view.tables[1].status, "submitting")
+        self.assertIn("being submitted", await view.reserve(1))
+        view.message.edit.assert_not_awaited()
+
+    async def test_failed_report_still_marks_table_recorded(self):
+        view = assignment_view(self.service, {1: [10, 11, 12]})
+        view.message.reply.side_effect = RuntimeError("reply failed")
+        user = interaction()
+        with self.assertLogs(level="ERROR"):
+            await ScoreConfirmationView(table_draft(view, 1)).submit_scores(user, "Club Leaderboard")
+        self.assertEqual(view.tables[1].status, "recorded")
+        self.assertIn("**Table 1** · Recorded (report unavailable)", view.message.edit.await_args.kwargs["content"])
+        self.assertIn("Scores were saved, but the report could not be posted", user.followup.send.await_args.args[0])
+
+    async def test_assignment_edit_failure_warns_submitter_without_reopening_table(self):
+        view = assignment_view(self.service, {1: [10, 11, 12]})
+        response = SimpleNamespace(status=403, reason="Forbidden")
+        view.message.edit.side_effect = discord.HTTPException(response, "edit failed")
+        user = interaction()
+        with self.assertLogs(level="ERROR"):
+            await ScoreConfirmationView(table_draft(view, 1)).submit_scores(user, "Club Leaderboard")
+        self.assertEqual(view.tables[1].status, "recorded")
+        self.assertIn("Scores were saved and the report was posted", user.followup.send.await_args.args[0])
+
+    async def test_validation_response_delivery_failure_does_not_lock_table(self):
+        view = assignment_view(self.service, {1: [10, 11, 12]})
+        self.submit.return_value = "Error: invalid"
+        user = interaction()
+        user.followup.send.side_effect = RuntimeError("delivery failed")
+        with self.assertRaisesRegex(RuntimeError, "delivery failed"):
+            await ScoreConfirmationView(table_draft(view, 1)).submit_scores(user, "Club Leaderboard")
+        self.assertEqual(view.tables[1].status, "open")
 
     async def test_validation_errors_can_be_corrected_without_duplicate_writes(self):
         self.submit.return_value = "Error: scores do not add up."
@@ -423,8 +576,9 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
         view = ScoreConfirmationView(draft)
         user = interaction()
         user.channel.send.side_effect = RuntimeError("announcement failed")
-        with self.assertRaises(RuntimeError):
+        with self.assertLogs(level="ERROR"):
             await view.submit_scores(user, "Club Leaderboard")
+        self.assertIn("Scores were saved, but the report could not be posted", user.followup.send.await_args.args[0])
         await view.submit_scores(user, "Club Leaderboard")
         self.submit.assert_awaited_once()
         self.assertIn("already been submitted", user.followup.send.await_args.args[0])

@@ -16,32 +16,24 @@ ELDER_ROLE: str               = assert_getenv("elder_role")
 # Google Sheets Stuff
 # ========================
 import gspread
-import asyncio
 
 CLUB_LEADERBOARD_URL: str     = assert_getenv("club_leaderboard_url")
 FRIENDLY_LEADERBOARD_URL: str = assert_getenv("friendly_leaderboard_url")
 MAX_NAME_LEN: int     = int(assert_getenv("max_name_len"))
 
 gs_client = gspread.service_account(filename='gs_service_account.json')
+gs_client.set_timeout((10, 30))
 # club leaderboard
 club_leaderboard_gs = gs_client.open_by_url(CLUB_LEADERBOARD_URL)
 club_leaderboard_registry = club_leaderboard_gs.worksheet("Registry")
 club_leaderboard_games = club_leaderboard_gs.worksheet("Games")
 club_leaderboard_scores = club_leaderboard_gs.worksheet("Scores")
 
-club_leaderboard_game_entry_lock = asyncio.Lock() # for both `games` and `scores` worksheets
-
 # friendly leaderboard
 friendly_leaderboard_gs = gs_client.open_by_url(FRIENDLY_LEADERBOARD_URL)
 friendly_leaderboard_registry = friendly_leaderboard_gs.worksheet("Registry")
 friendly_leaderboard_games = friendly_leaderboard_gs.worksheet("Games")
 friendly_leaderboard_scores = friendly_leaderboard_gs.worksheet("Scores")
-
-friendly_leaderboard_game_entry_lock = asyncio.Lock() # for both `games` and `scores` worksheets
-
-# registry lock (used for both leaderboards)
-registry_lock = asyncio.Lock()
-
 
 # ========================
 # Ruleset Stuff

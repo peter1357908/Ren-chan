@@ -10,6 +10,7 @@ from .config import *
 from .helpers import *
 from .lobby import LobbyView
 from .score_entry import ScoreEntryService, ScoreSubmission
+from .sheets import run_sheet_operation
 
 
 class Utilities(commands.Cog):
@@ -21,7 +22,7 @@ class Utilities(commands.Cog):
 
     @app_commands.command(name="lobby", description="Create a lobby for assigning players to tables.")
     @app_commands.describe(name="The name of the lobby.")
-    async def lobby(self, interaction: Interaction, name: app_commands.Range[str, 1, 100] = "Leaderboard Games"):
+    async def lobby(self, interaction: Interaction, name: app_commands.Range[str, 1, 100] = "Mahjong Lobby"):
         service = ScoreEntryService(
             OFFICER_ROLE, ELDER_ROLE, BOT_MAINTAINER_ID, self._submit_lobby_scores,
             SANMA_STARTING_POINTS, YONMA_STARTING_POINTS,
@@ -39,7 +40,7 @@ class Utilities(commands.Cog):
         name: str,
         registry: gspread.Worksheet
     ) -> None:
-        # this helper should only be called within a `registry_lock`
+        # Called inside the serialized registry operation.
 
         found_old_registration = old_registration_cell is not None
 
@@ -68,48 +69,44 @@ class Utilities(commands.Cog):
         """
         if len(name) > MAX_NAME_LEN:
             return f"Please keep your preferred name within {MAX_NAME_LEN} characters and `/register` again."
+        return await run_sheet_operation(lambda: self._register_sync(server_member, name))
 
-        async with registry_lock:
-            # check if the `name` is already taken on either leaderboard
-            # since the registry should be consistent across both leaderboards,
-            # we complain when it's only taken on one of the leaderboards
-            found_name_cell = club_leaderboard_registry.find(name, in_column=2)
-            name_taken_club = found_name_cell is not None
-            
-            found_name_cell = friendly_leaderboard_registry.find(name, in_column=2)
-            name_taken_friendly = found_name_cell is not None
+    def _register_sync(self, server_member: discord.Member, name: str) -> str:
+        # Check both leaderboards before changing either registry.
+        found_name_cell = club_leaderboard_registry.find(name, in_column=2)
+        name_taken_club = found_name_cell is not None
 
-            if name_taken_club or name_taken_friendly:
-                if name_taken_club and name_taken_friendly:
-                    return f"The name **\"{name}\"** is already taken. Please choose a different name."
-                elif name_taken_club:
-                    return f"The name **\"{name}\"** is already taken on the Club Leaderboard, but it's not present on the Friendly Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
-                else:
-                    return f"The name **\"{name}\"** is already taken on the Friendly Leaderboard, but it's not present on the Club Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
+        found_name_cell = friendly_leaderboard_registry.find(name, in_column=2)
+        name_taken_friendly = found_name_cell is not None
 
-            # similarly, check if the current member is already registered, by Discord ID.
-            # since the registry should be consistent across both leaderboards,
-            # we complain when it only shows up on one of the leaderboards
-            discord_name = get_discord_name(server_member)
-
-            found_discord_cell_club = club_leaderboard_registry.find(discord_name, in_column=1)
-            discord_taken_club = found_discord_cell_club is not None
-            
-            found_discord_cell_friendly = friendly_leaderboard_registry.find(discord_name, in_column=1)
-            discord_taken_friendly = found_discord_cell_friendly is not None
-
-            if discord_taken_club and not discord_taken_friendly:
-                return f"You are already registered on the Club Leaderboard, but not on the Friendly Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
-            elif discord_taken_friendly and not discord_taken_club:
-                return f"You are already registered on the Friendly Leaderboard, but not on the Club Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
-
-            self._register_on_one_leaderboard(found_discord_cell_club, discord_name, name, club_leaderboard_registry)
-            self._register_on_one_leaderboard(found_discord_cell_friendly, discord_name, name, friendly_leaderboard_registry)
-
-            if discord_taken_club:
-                return f"{server_member.mention} updated their registration with name **\"{name}\"**."
+        if name_taken_club or name_taken_friendly:
+            if name_taken_club and name_taken_friendly:
+                return f"The name **\"{name}\"** is already taken. Please choose a different name."
+            elif name_taken_club:
+                return f"The name **\"{name}\"** is already taken on the Club Leaderboard, but it's not present on the Friendly Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
             else:
-                return f"{server_member.mention} registered with name **\"{name}\"**."
+                return f"The name **\"{name}\"** is already taken on the Friendly Leaderboard, but it's not present on the Club Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
+
+        discord_name = get_discord_name(server_member)
+
+        found_discord_cell_club = club_leaderboard_registry.find(discord_name, in_column=1)
+        discord_taken_club = found_discord_cell_club is not None
+
+        found_discord_cell_friendly = friendly_leaderboard_registry.find(discord_name, in_column=1)
+        discord_taken_friendly = found_discord_cell_friendly is not None
+
+        if discord_taken_club and not discord_taken_friendly:
+            return f"You are already registered on the Club Leaderboard, but not on the Friendly Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
+        elif discord_taken_friendly and not discord_taken_club:
+            return f"You are already registered on the Friendly Leaderboard, but not on the Club Leaderboard. Please contact <@{BOT_MAINTAINER_ID}> to resolve this inconsistency."
+
+        self._register_on_one_leaderboard(found_discord_cell_club, discord_name, name, club_leaderboard_registry)
+        self._register_on_one_leaderboard(found_discord_cell_friendly, discord_name, name, friendly_leaderboard_registry)
+
+        if discord_taken_club:
+            return f"{server_member.mention} updated their registration with name **\"{name}\"**."
+        else:
+            return f"{server_member.mention} registered with name **\"{name}\"**."
             
     
     @app_commands.command(name="register", description="Register with your name (or update your current registration) on our leaderboards.")
@@ -134,25 +131,25 @@ class Utilities(commands.Cog):
         await interaction.followup.send(content=response)
 
     async def _unregister(self, server_member: discord.Member) -> str:
+        return await run_sheet_operation(lambda: self._unregister_sync(server_member))
+
+    def _unregister_sync(self, server_member: discord.Member) -> str:
         discord_name = get_discord_name(server_member)
 
-        # since we are just unregistering, we don't need to worry about consistency checks
-        # just remove any existing registration on both leaderboards
-        async with registry_lock:
-            found_discord_cell_club = club_leaderboard_registry.find(discord_name, in_column=1)
-            registered_club = found_discord_cell_club is not None
-            if registered_club:
-                club_leaderboard_registry.delete_rows(found_discord_cell_club.row)
+        found_discord_cell_club = club_leaderboard_registry.find(discord_name, in_column=1)
+        registered_club = found_discord_cell_club is not None
+        if registered_club:
+            club_leaderboard_registry.delete_rows(found_discord_cell_club.row)
 
-            found_discord_cell_friendly = friendly_leaderboard_registry.find(discord_name, in_column=1)
-            registered_friendly = found_discord_cell_friendly is not None
-            if registered_friendly:
-                friendly_leaderboard_registry.delete_rows(found_discord_cell_friendly.row)
+        found_discord_cell_friendly = friendly_leaderboard_registry.find(discord_name, in_column=1)
+        registered_friendly = found_discord_cell_friendly is not None
+        if registered_friendly:
+            friendly_leaderboard_registry.delete_rows(found_discord_cell_friendly.row)
 
-            if registered_club or registered_friendly:
-                return f"{server_member.mention} has been unregistered."
-            else:
-                return f"{server_member.mention} is not registered."
+        if registered_club or registered_friendly:
+            return f"{server_member.mention} has been unregistered."
+        else:
+            return f"{server_member.mention} is not registered."
 
     @app_commands.command(name="unregister", description="Remove your registered information.")
     async def unregister(self, interaction: Interaction):
@@ -274,17 +271,17 @@ class Utilities(commands.Cog):
         if leaderboard_type == "Club Leaderboard":
             games_sheet = club_leaderboard_games
             scores_sheet = club_leaderboard_scores
-            game_entry_lock = club_leaderboard_game_entry_lock
             url = CLUB_LEADERBOARD_URL
         else:
             games_sheet = friendly_leaderboard_games
             scores_sheet = friendly_leaderboard_scores
-            game_entry_lock = friendly_leaderboard_game_entry_lock
             url = FRIENDLY_LEADERBOARD_URL
 
-        async with game_entry_lock:
+        def append_scores():
             games_sheet.append_row(game_row)
             scores_sheet.append_rows(score_rows)
+
+        await run_sheet_operation(append_scores)
 
         score_printout = f"Successfully entered scores for a {game_type} game onto **[{leaderboard_type}]({url})**:\n"
         for ps in player_scores:
