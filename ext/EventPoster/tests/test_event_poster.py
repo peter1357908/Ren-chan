@@ -83,10 +83,22 @@ class CalendarTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid Discord"):
             select_events([event], "UTC", NOW, frozenset())
 
-    def test_description_keeps_links_when_converting_html(self):
-        event = google_event("meeting", 1, description='<p>Details: <a href="https://example.com">website</a></p>')
+    def test_description_retains_text_without_rich_text_formatting(self):
+        event = google_event(
+            "meeting", 1,
+            description=(
+                '<p>Details: <a href="https://example.com"><b>website &amp; more</b></a>'
+                '<br>Visit <a href="https://example.org">https://example.org</a></p>'
+                '<div><i>Next</i> line</div>'
+            ),
+        )
         result = select_events([event], "UTC", NOW, frozenset())[0]
-        self.assertEqual(result.description, "Details: website (https://example.com)")
+        self.assertEqual(result.description, "Details: website & more\nVisit https://example.org\nNext line")
+
+    def test_description_ignores_link_target_for_field_limit(self):
+        event = google_event("meeting", 1, description=f'<a href="https://example.com/{"x" * 1000}">Details</a>')
+        result = select_events([event], "UTC", NOW, frozenset())[0]
+        self.assertEqual(result.description, "Details")
 
 
 class ConfigTests(unittest.TestCase):

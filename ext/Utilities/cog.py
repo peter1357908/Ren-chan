@@ -291,7 +291,7 @@ class Utilities(commands.Cog):
 
         return score_printout
 
-    @app_commands.command(name="enter_game_result", description="Enter scores for a game.")
+    @app_commands.command(name="enter_game_result", description="Enter scores for a game. Anyone can enter friendly leaderboard results but only authorized users can enter club leaderboard results.")
     async def enter_game_result(self, interaction: Interaction) -> None:
         draft = ScoreDraft(self._score_entry_service(), interaction.user.id, ["", "", "", ""])
         await interaction.response.send_modal(SeatsModal(draft, initial=True))

@@ -18,7 +18,7 @@ Within `lookahead_days` (365 by default), the bot posts the next upcoming occurr
 
 Google Calendar is authoritative for bot-managed events: deleting one only on Discord may cause it to be recreated on sync. The bot leaves other Discord events alone and does not delete events that have already started. A failed Calendar fetch does not delete Discord events.
 
-All-day events use midnight in the calendar's time zone. Events without a location use "See event description", and HTML descriptions are converted to plain text. Events exceeding Discord's field limits cause sync to fail rather than being truncated.
+All-day events use midnight in the calendar's time zone. Events without a location use "See event description". HTML descriptions are converted to plain text: formatting and hyperlink targets are discarded, while visible link text (including visible URLs) is retained. Events exceeding Discord's field limits cause sync to fail rather than being truncated.
 
 ## Reminders
 
