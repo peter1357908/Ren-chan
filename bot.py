@@ -98,9 +98,15 @@ async def on_ready():
 # official way to handle all regular command errors
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    if isinstance(error, commands.errors.NotOwner):
-        await ctx.send(f"You need to be this bot's owner to use this command.")
-    else:
+    try:
+        if isinstance(error, commands.errors.NotOwner):
+            message = f"`{COMMAND_PREFIX}` commands are exclusive to this bot's owner."
+        elif isinstance(error, commands.CommandNotFound):
+            message = f"Unknown `{COMMAND_PREFIX}` command."
+        else:
+            message = f"Command `{COMMAND_PREFIX}{ctx.command or ''}` failed. Please check the bot log for details."
+        await ctx.reply(message, allowed_mentions=discord.AllowedMentions.none())
+    finally:
         raise error
 
 # somewhat unofficial way to handle all slash command errors

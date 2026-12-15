@@ -78,7 +78,7 @@ This repo does contain a GitHub Actions workflow that automates deployment to a 
 1. Check the GitHub Actions run for success. The workflow runs [`deploy.sh`](./deploy/deploy.sh) on the server, which pulls the server checkout's configured branch, installs dependencies, and restarts the service.
 1. If slash commands or their permissions were added or changed, the bot owner must send the regular Discord command `rc/sync` after deployment.
 
-The regular command `rc/restart` restarts the bot but does not pull changes; see [bot.py](./bot.py) for the admin commands.
+The regular command `rc/restart` restarts the bot but does not pull changes; see [bot.py](./bot.py) for the admin commands. Regular command failures are logged and receive a reply if the bot can send messages in the channel, including for unrecognized prefixed commands and unauthorized attempts.
 
 ## Running the bot
 
